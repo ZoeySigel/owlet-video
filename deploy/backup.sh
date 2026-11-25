@@ -36,4 +36,6 @@ mkdir -p "$tmp/tmp"
 rsync -a "$data_dir/tmp/" "$tmp/tmp/"
 mv -- "$tmp" "$base/$stamp"
 trap - EXIT
-find "$base" -mindepth 1 -maxdepth 1 -type d -name '20*' -mtime +6 -exec rm -rf -- {} +
+if [[ "${BACKUP_PRUNE:-true}" == true ]]; then
+  find "$base" -mindepth 1 -maxdepth 1 -type d -name '20*' -mtime +6 -exec rm -rf -- {} +
+fi
