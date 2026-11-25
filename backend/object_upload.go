@@ -101,11 +101,7 @@ func (a *App) directObjectUploadEnabled(c *gin.Context) bool {
 	if pilot == "" {
 		return true
 	}
-	id, _ := c.Get("userID")
-	if id == nil {
-		id = a.optionalUser(c)
-	}
-	return fmt.Sprint(id) == pilot
+	return strconv.FormatUint(uint64(a.optionalUser(c)), 10) == pilot
 }
 
 func (a *App) createObjectUpload(c *gin.Context) {

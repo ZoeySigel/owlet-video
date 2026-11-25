@@ -107,6 +107,12 @@ func (a *App) coreRoutes(r *gin.Engine) {
 	r.Use(metrics.HTTPMiddleware())
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	r.GET("/api/v1/capabilities", func(c *gin.Context) {
+		if a.cfg.ObjectStorage.PilotUserID != "" && a.cfg.ObjectStorage.DirectUpload && a.objects != nil {
+			a.authenticate(c, true)
+			return
+		}
+		c.Next()
+	}, func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.JSON(200, gin.H{"engine": "gcfeed", "recommendation": true, "favorites": true, "baseline": coreBaseline, "directVideoUpload": a.directObjectUploadEnabled(c)})
 	})
