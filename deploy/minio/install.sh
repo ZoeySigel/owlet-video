@@ -27,12 +27,12 @@ fi
 systemctl daemon-reload
 systemctl enable --now owlet-minio.service
 for attempt in {1..30}; do
-  if curl --quiet --fail --max-time 2 http://127.0.0.1:9000/minio/health/ready >/dev/null; then
+  if curl --silent --fail --max-time 2 http://127.0.0.1:9000/minio/health/ready >/dev/null; then
     break
   fi
   sleep 1
 done
-curl --quiet --fail --max-time 2 http://127.0.0.1:9000/minio/health/ready >/dev/null
+curl --silent --fail --max-time 2 http://127.0.0.1:9000/minio/health/ready >/dev/null
 
 source "$config/minio.env"
 export MC_HOST_owlet="http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@127.0.0.1:9000"
