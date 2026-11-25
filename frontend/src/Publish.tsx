@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import SparkMD5 from "spark-md5";
 import {
   Button,
@@ -50,6 +50,8 @@ export default function Publish({
   const [phase, setPhase] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [canCancel, setCanCancel] = useState(false);
+  const objectAbort = useRef<AbortController | null>(null);
   const publish = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file || !user || busy) return;
@@ -64,7 +66,84 @@ export default function Publish({
       setPhase("正在校验视频");
       const md5 = await hashFile(file, (f) => setProgress(Math.round(f * 15)));
       setPhase("正在准备上传");
-      const key = `owlet-upload:${user.id}:${md5}`;
+      const objectKey = `owlet-object-upload:${user.id}:${md5}`;
+      const legacyKey = `owlet-upload:${user.id}:${md5}`;
+      const capabilities = await api<{ directVideoUpload?: boolean }>("/capabilities", { cache: "no-store", signal: AbortSignal.timeout(30000) });
+      let key = legacyKey;
+      let uploadBackend = "local";
+      let uploadId = "";
+      const legacyId = localStorage.getItem(legacyKey);
+      let resumeLegacy = false;
+      if (legacyId && capabilities.directVideoUpload) {
+        try {
+          const status = await api<{ published: boolean }>(`/uploads/${legacyId}`, { signal: AbortSignal.timeout(30000) });
+          resumeLegacy = !status.published;
+        } catch (err) {
+          if (!(err instanceof Error) || !["upload_not_found", "invalid_upload", "upload_expired"].includes(err.message)) throw err;
+        }
+        if (!resumeLegacy) localStorage.removeItem(legacyKey);
+      }
+      if (localStorage.getItem(objectKey) || (capabilities.directVideoUpload && !resumeLegacy)) {
+        const { uploadVideoObject } = await import("./objectUpload");
+        const controller = new AbortController();
+        objectAbort.current = controller;
+        setCanCancel(true);
+        try {
+          const result = await uploadVideoObject(file, md5, objectKey, !!capabilities.directVideoUpload, setProgress, setPhase, controller.signal);
+          if (result?.state === "published") {
+            localStorage.removeItem(objectKey);
+            alert("发布成功");
+            navigate("watch", { id: String(result.videoId) });
+            return;
+          }
+          if (result?.state === "ready") {
+            key = objectKey;
+            uploadId = result.uploadId;
+            uploadBackend = "object";
+          }
+        } finally {
+          setCanCancel(false);
+        }
+      }
+      if (!uploadId) {
+        uploadId = await uploadLegacyVideo(file, md5, legacyKey, setProgress, setPhase);
+      }
+      let coverId = "";
+      if (cover) {
+        setPhase("正在上传封面");
+        const form = new FormData();
+        form.set("file", cover);
+        const result = await api<{ coverId: string }>("/covers", {
+          method: "POST",
+          signal: AbortSignal.timeout(120000),
+          body: form,
+        });
+        coverId = result.coverId;
+      }
+      setPhase("正在发布");
+      const video = await api<Video>("/videos", {
+        method: "POST",
+        signal: AbortSignal.timeout(30000),
+        body: json({ uploadId, title, description, coverId, uploadBackend }),
+      });
+      localStorage.removeItem(key);
+      setProgress(100);
+      alert("发布成功");
+      navigate("watch", { id: String(video.id) });
+    } catch (err) {
+      if (objectAbort.current?.signal.aborted) {
+        setProgress(0);
+        setPhase("上传已取消");
+      } else {
+        setError(errorMessage(err));
+        setPhase("上传中断；重新提交可续传");
+      }
+    } finally {
+      objectAbort.current = null;
+      setBusy(false);
+    }
+  };
+  async function uploadLegacyVideo(file: File, md5: string, key: string, onProgress: (f: number) => void, onPhase: (phase: string) => void) {
       let uploadId = localStorage.getItem(key) || "";
       let uploaded: number[] = [];
       if (uploadId) {
@@ -85,7 +164,7 @@ export default function Publish({
             uploaded = status.uploaded || [];
           }
         } catch (err) {
-          if (err instanceof Error && ["upload_not_found", "invalid_upload"].includes(err.message)) uploadId = "";
+          if (err instanceof Error && ["upload_not_found", "invalid_upload", "upload_expired"].includes(err.message)) uploadId = "";
           else throw err;
         }
       }
@@ -105,12 +184,12 @@ export default function Publish({
       const count = Math.ceil(file.size / CHUNK);
       const done = new Set(uploaded);
       const inFlight = new Map<number, number>();
-      const updateProgress = () => setProgress(uploadProgress(file.size, CHUNK, done, inFlight));
+      const updateProgress = () => onProgress(uploadProgress(file.size, CHUNK, done, inFlight));
       const controller = new AbortController();
       let firstError: unknown;
       let cursor = 0;
       let stopped = false;
-      setPhase("正在上传");
+      onPhase("正在上传");
       updateProgress();
       const worker = async () => {
         try {
@@ -144,37 +223,10 @@ export default function Publish({
         (r): r is PromiseRejectedResult => r.status === "rejected",
       );
       if (failure) throw firstError || failure.reason;
-      setPhase("正在处理视频");
+      onPhase("正在处理视频");
       await api("/uploads/" + uploadId + "/complete", { method: "POST", signal: AbortSignal.timeout(120000) });
-      let coverId = "";
-      if (cover) {
-        setPhase("正在上传封面");
-        const form = new FormData();
-        form.set("file", cover);
-        const result = await api<{ coverId: string }>("/covers", {
-          method: "POST",
-          signal: AbortSignal.timeout(120000),
-          body: form,
-        });
-        coverId = result.coverId;
-      }
-      setPhase("正在发布");
-      const video = await api<Video>("/videos", {
-        method: "POST",
-        signal: AbortSignal.timeout(30000),
-        body: json({ uploadId, title, description, coverId }),
-      });
-      localStorage.removeItem(key);
-      setProgress(100);
-      alert("发布成功");
-      navigate("watch", { id: String(video.id) });
-    } catch (err) {
-      setError(errorMessage(err));
-      setPhase("上传中断；重新提交可续传");
-    } finally {
-      setBusy(false);
-    }
-  };
+      return uploadId;
+  }
   if (!user)
     return (
       <section>
@@ -270,6 +322,7 @@ export default function Publish({
             <Icon name="upload" />
             {busy ? `${phase} · ${progress}%` : "发布视频"}
           </Button>
+          {canCancel && <Button type="button" onClick={() => objectAbort.current?.abort()}>取消上传</Button>}
         </div>
       </form>
     </section>

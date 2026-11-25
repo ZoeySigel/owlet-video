@@ -30,6 +30,7 @@ type App struct {
 	runtimeOnce sync.Once
 	runtime     *appRuntime
 	core        *coreServices
+	objects     *objectStorage
 }
 
 func main() {
@@ -66,6 +67,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	objects, err := newObjectStorage(cfg.ObjectStorage)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(os.Args) > 1 && runObjectStorageCommand(os.Args[1], os.Args[2:], db, cfg, objects) {
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "grant-admin" {
 		if len(os.Args) != 3 {
 			log.Fatal("usage: owlet-video grant-admin USERNAME")
@@ -89,7 +97,7 @@ func main() {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword, DB: cfg.RedisDB, PoolSize: 8, DialTimeout: cfg.RedisTimeout, ReadTimeout: cfg.RedisTimeout, WriteTimeout: cfg.RedisTimeout, PoolTimeout: cfg.RedisTimeout, MaxRetries: -1, ContextTimeoutEnabled: true})
-	app := &App{cfg: cfg, db: db, redis: rdb}
+	app := &App{cfg: cfg, db: db, redis: rdb, objects: objects}
 	if err := app.initCore(); err != nil {
 		log.Fatal(err)
 	}
@@ -131,6 +139,9 @@ func main() {
 			log.Fatal(err)
 		}
 	case "worker":
+		if app.objects != nil {
+			go app.runObjectUploadWorker(ctx)
+		}
 		if err := app.coreWorker(ctx); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
@@ -144,6 +155,11 @@ func main() {
 	case "cleanup":
 		if err := app.cleanupUploads(); err != nil {
 			log.Fatal(err)
+		}
+		if app.objects != nil {
+			if err := app.cleanupObjectUploads(ctx); err != nil {
+				log.Fatal(err)
+			}
 		}
 	default:
 		log.Fatal("mode must be api, worker, invite, or cleanup")
@@ -167,6 +183,8 @@ func (a *App) router() *gin.Engine {
 	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
 	r.GET("/livez", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 	r.GET("/healthz", a.health)
+	r.GET("/media/*key", a.serveMedia)
+	r.HEAD("/media/*key", a.serveMedia)
 	v := r.Group("/api/v1")
 	v.POST("/auth/register", a.rateLimit("register", 20, time.Hour), a.register)
 	v.POST("/auth/login", a.rateLimit("login", 60, time.Hour), a.login)
@@ -183,6 +201,7 @@ func (a *App) router() *gin.Engine {
 	v.GET("/users/:id/following", a.following)
 	auth := v.Group("")
 	auth.Use(a.auth())
+	a.objectUploadRoutes(auth)
 	auth.PATCH("/me", a.updateMe)
 	auth.PATCH("/auth/password", a.changePassword)
 	auth.POST("/me/avatar", a.uploadAvatar)

@@ -13,6 +13,7 @@ type Config struct {
 	MaxMediaBytes                                                                      int64
 	RedisTimeout, DBTimeout                                                            time.Duration
 	RedisDB                                                                            int
+	ObjectStorage                                                                      objectStorageConfig
 }
 
 func env(key, fallback string) string {
@@ -38,6 +39,7 @@ func configFromEnv() Config {
 		MaxMediaBytes: max,
 		RedisTimeout:  durationEnv("REDIS_TIMEOUT", 200*time.Millisecond),
 		DBTimeout:     durationEnv("DB_TIMEOUT", 3*time.Second),
+		ObjectStorage: objectStorageConfigFromEnv(),
 	}
 }
 

@@ -6,10 +6,40 @@ owl-et.me {
             flush_interval -1
         }
     }
+    @object_upload {
+        method PUT
+        path /owlet-staging/pending/*
+    }
+    @object_read {
+        method GET HEAD
+        path /owlet-media/videos/* /owlet-media/covers/* /owlet-media/avatars/*
+    }
+    @object_namespaces path /owlet-staging/* /owlet-media/*
+    handle @object_namespaces {
+        route {
+            handle @object_upload {
+                request_body {
+                    max_size 5242880
+                }
+                reverse_proxy 127.0.0.1:9000
+            }
+            handle @object_read {
+                header X-Content-Type-Options nosniff
+                header Referrer-Policy no-referrer
+                reverse_proxy 127.0.0.1:9000
+            }
+            respond 404
+        }
+    }
     handle /media/* {
-        root * /var/lib/owlet-video
         header X-Content-Type-Options nosniff
-        file_server
+        reverse_proxy 127.0.0.1:8080 {
+            @legacy status 404
+            handle_response @legacy {
+                root * /var/lib/owlet-video
+                file_server
+            }
+        }
     }
     handle {
         root * /srv/owlet-video/current/web

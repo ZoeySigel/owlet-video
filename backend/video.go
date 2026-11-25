@@ -89,6 +89,10 @@ func (a *App) initUpload(c *gin.Context) {
 		c.JSON(201, gin.H{"id": reusable.ID, "chunkSize": chunkSize})
 		return
 	}
+	if a.directObjectUploadEnabled(c) {
+		errorJSON(c, http.StatusConflict, "direct_upload_required")
+		return
+	}
 	var used int64
 	a.db.Model(&Video{}).Select("COALESCE(SUM(size),0)").Scan(&used)
 	if used+body.Size > a.cfg.MaxMediaBytes {
@@ -276,18 +280,50 @@ func (a *App) saveImage(c *gin.Context, folder string) (string, error) {
 }
 
 func (a *App) uploadAvatar(c *gin.Context) {
-	path, err := a.saveImage(c, "media/avatars")
+	folder := "media/avatars"
+	useObjects := a.objects != nil && a.cfg.ObjectStorage.ReadFirst
+	if useObjects {
+		folder = "tmp/avatars"
+	}
+	path, err := a.saveImage(c, folder)
 	if err != nil {
 		errorJSON(c, 400, "invalid_image")
 		return
 	}
-	url := "/" + strings.TrimPrefix(path, "media/")
-	if err := a.db.Model(&User{}).Where("id = ?", currentID(c)).Update("avatar_url", "/media/"+strings.TrimPrefix(path, "media/")).Error; err != nil {
+	key := "avatars/" + filepath.Base(path)
+	url := "/media/" + key
+	db := a.db.WithContext(c.Request.Context())
+	if useObjects {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), objectRequestLimit)
+		defer cancel()
+		name := filepath.Join(a.cfg.DataDir, filepath.FromSlash(path))
+		defer os.Remove(name)
+		file, err := os.Open(name)
+		if err != nil {
+			objectUploadError(c, err)
+			return
+		}
+		defer file.Close()
+		if err := a.objects.importFile(ctx, key, file); err != nil {
+			objectUploadError(c, err)
+			return
+		}
+		err = db.Transaction(func(tx *gorm.DB) error {
+			if err := registerObjectMedia(tx, key); err != nil {
+				return err
+			}
+			return tx.Model(&User{}).Where("id = ?", currentID(c)).Update("avatar_url", url).Error
+		})
+		if err != nil {
+			objectUploadError(c, err)
+			return
+		}
+	} else if err := db.Model(&User{}).Where("id = ?", currentID(c)).Update("avatar_url", url).Error; err != nil {
 		errorJSON(c, 500, "update_failed")
 		return
 	}
 	a.invalidateAuthor(currentID(c))
-	c.JSON(200, gin.H{"url": "/media" + url})
+	c.JSON(200, gin.H{"url": url})
 }
 
 func (a *App) uploadCover(c *gin.Context) {
@@ -301,14 +337,22 @@ func (a *App) uploadCover(c *gin.Context) {
 
 var tagPattern = regexp.MustCompile(`#[\p{L}\p{N}_]{1,60}`)
 
+type publishVideoRequest struct {
+	UploadID, Title, Description, CoverID, UploadBackend string
+}
+
 func (a *App) publishVideo(c *gin.Context) {
-	var body struct{ UploadID, Title, Description, CoverID string }
+	var body publishVideoRequest
 	if c.ShouldBindJSON(&body) != nil || len(strings.TrimSpace(body.Title)) < 1 || len(body.Title) > 160 || len(body.Description) > 2000 {
 		errorJSON(c, 400, "invalid_video")
 		return
 	}
 	if _, err := uuid.Parse(body.UploadID); err != nil {
 		errorJSON(c, 400, "invalid_upload")
+		return
+	}
+	if body.UploadBackend == "object" {
+		a.publishObjectVideo(c, body)
 		return
 	}
 	var u Upload
@@ -360,18 +404,8 @@ func (a *App) publishVideo(c *gin.Context) {
 	}
 	v := Video{UserID: currentID(c), Title: strings.TrimSpace(body.Title), Description: body.Description, FilePath: rel, CoverPath: coverPath, Size: u.Size, PublishedAt: time.Now()}
 	err := a.db.Transaction(func(tx *gorm.DB) error {
-		if err := a.createCoreVideo(tx, &v); err != nil {
+		if err := a.storePublishedVideo(tx, &v); err != nil {
 			return err
-		}
-		seen := map[string]bool{}
-		for _, raw := range tagPattern.FindAllString(body.Title+" "+body.Description, -1) {
-			tag := strings.ToLower(strings.TrimPrefix(raw, "#"))
-			if !seen[tag] {
-				seen[tag] = true
-				if err := tx.Create(&VideoTag{VideoID: v.ID, Tag: tag}).Error; err != nil {
-					return err
-				}
-			}
 		}
 		if err := tx.Model(&Upload{}).Where("id = ? AND published = ?", u.ID, false).Update("published", true).Error; err != nil {
 			return err
@@ -387,6 +421,23 @@ func (a *App) publishVideo(c *gin.Context) {
 	a.cacheUpload(u)
 	a.hydrateVideo(&v)
 	c.JSON(201, v)
+}
+
+func (a *App) storePublishedVideo(tx *gorm.DB, v *Video) error {
+	if err := a.createCoreVideo(tx, v); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, raw := range tagPattern.FindAllString(v.Title+" "+v.Description, -1) {
+		tag := strings.ToLower(strings.TrimPrefix(raw, "#"))
+		if !seen[tag] {
+			seen[tag] = true
+			if err := tx.Create(&VideoTag{VideoID: v.ID, Tag: tag}).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *App) hydrateVideo(v *Video) {
