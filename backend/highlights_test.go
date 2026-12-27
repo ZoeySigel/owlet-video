@@ -5,14 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/gorm"
 )
 
 func TestSoftAuthAndProfilerIsolation(t *testing.T) {
@@ -62,7 +60,7 @@ func sessionFixture(t *testing.T, a *App, uid uint) ([]*http.Cookie, string) {
 	if err = a.db.Create(&s).Error; err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.db.Delete(&Session{}, "id = ?", sid); a.redis.Del(context.Background(), sessionKey(sid)) })
+	t.Cleanup(func() { a.db.Delete(&Session{}, "id = ?", sid) })
 	return []*http.Cookie{{Name: "owlet_access", Value: access}, {Name: "owlet_refresh", Value: refresh}}, sid
 }
 func callAPI(a *App, method, path, body string, cookies []*http.Cookie) *httptest.ResponseRecorder {
@@ -76,38 +74,19 @@ func callAPI(a *App, method, path, body string, cookies []*http.Cookie) *httptes
 	return w
 }
 
-func TestSessionCacheHealingRevocationAndRename(t *testing.T) {
+func TestSessionRevocationAndRename(t *testing.T) {
 	a := integrationApp(t)
 	v := fixtureVideos(t, a, 1)[0]
 	cookies, sid := sessionFixture(t, a, v.UserID)
 	if w := callAPI(a, "GET", "/api/v1/auth/me", "", cookies); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	if a.redis.Exists(context.Background(), sessionKey(sid)).Val() != 1 {
-		t.Fatal("session cache not filled")
-	}
-	var sessionQueries atomic.Int64
-	callback := "session-query-" + uuid.NewString()
-	if err := a.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "sessions" {
-			sessionQueries.Add(1)
-		}
-	}); err != nil {
+	// A forged or stale cache entry must never grant a revoked session.
+	if err := a.redis.Set(context.Background(), "auth:session:v1:"+sid, "revoked", time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.db.Callback().Query().Remove(callback) })
-	if _, err := a.loadSession(context.Background(), sid); err != nil {
-		t.Fatal(err)
-	}
-	if sessionQueries.Load() != 0 {
-		t.Fatal("warm auth cache still queried sessions")
-	}
-	a.redis.Del(context.Background(), sessionKey(sid))
-	if _, err := a.loadSession(context.Background(), sid); err != nil {
-		t.Fatal(err)
-	}
-	if sessionQueries.Load() != 1 {
-		t.Fatal("missing auth cache did not query and heal")
+	if w := callAPI(a, "GET", "/api/v1/auth/me", "", cookies); w.Code != 200 {
+		t.Fatalf("obsolete cache changed auth: %s", w.Body.String())
 	}
 	w := callAPI(a, "PATCH", "/api/v1/me", `{"username":"renamed`+uuid.NewString()[:8]+`"}`, cookies)
 	if w.Code != 200 {

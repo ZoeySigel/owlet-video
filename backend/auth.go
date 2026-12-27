@@ -56,7 +56,6 @@ func (a *App) setCookies(c *gin.Context, access, refresh string) {
 }
 
 func (a *App) clearCookies(c *gin.Context) {
-	a.setCookies(c, "", "")
 	for _, name := range []string{"owlet_access", "owlet_refresh"} {
 		path := "/api/v1"
 		if name == "owlet_refresh" {
@@ -66,26 +65,27 @@ func (a *App) clearCookies(c *gin.Context) {
 	}
 }
 
-func (a *App) newSession(c *gin.Context, userID uint) error {
-	return a.newSessionOn(a.db, c, userID)
+type sessionTokens struct{ access, refresh string }
+
+func (a *App) issueTokens(uid uint, sid string) (sessionTokens, error) {
+	var t sessionTokens
+	var err error
+	t.access, err = a.signToken(uid, sid, "access", accessTTL)
+	if err != nil {
+		return t, err
+	}
+	t.refresh, err = a.signToken(uid, sid, "refresh", refreshTTL)
+	return t, err
 }
 
-func (a *App) newSessionOn(db *gorm.DB, c *gin.Context, userID uint) error {
+// Never send Set-Cookie from inside a transaction. Its commit can still fail.
+func (a *App) createSession(tx *gorm.DB, uid uint) (sessionTokens, error) {
 	sid := uuid.NewString()
-	access, err := a.signToken(userID, sid, "access", accessTTL)
+	t, err := a.issueTokens(uid, sid)
 	if err != nil {
-		return err
+		return t, err
 	}
-	refresh, err := a.signToken(userID, sid, "refresh", refreshTTL)
-	if err != nil {
-		return err
-	}
-	s := Session{ID: sid, UserID: userID, RefreshHash: shaHex(refresh), ExpiresAt: time.Now().Add(refreshTTL)}
-	if err := db.Create(&s).Error; err != nil {
-		return err
-	}
-	a.setCookies(c, access, refresh)
-	return nil
+	return t, tx.Create(&Session{ID: sid, UserID: uid, RefreshHash: shaHex(t.refresh), ExpiresAt: time.Now().Add(refreshTTL)}).Error
 }
 
 func (a *App) auth() gin.HandlerFunc { return func(c *gin.Context) { a.authenticate(c, false) } }
@@ -151,7 +151,8 @@ func (a *App) register(c *gin.Context) {
 		return
 	}
 	var user User
-	err = a.db.Transaction(func(tx *gorm.DB) error {
+	var tokens sessionTokens
+	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var invite Invite
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("code_hash = ? AND used_by IS NULL AND expires_at > ?", shaHex(body.Invite), time.Now()).First(&invite).Error; err != nil {
 			return err
@@ -160,16 +161,22 @@ func (a *App) register(c *gin.Context) {
 		if err := a.createCoreUser(tx, &user); err != nil {
 			return err
 		}
-		return tx.Model(&invite).Update("used_by", user.ID).Error
+		if err := tx.Model(&invite).Update("used_by", user.ID).Error; err != nil {
+			return err
+		}
+		var err error
+		tokens, err = a.createSession(tx, user.ID)
+		return err
 	})
 	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, gorm.ErrDuplicatedKey) {
+			authError(c, err)
+			return
+		}
 		errorJSON(c, 400, "invalid_invite_or_username")
 		return
 	}
-	if a.newSession(c, user.ID) != nil {
-		errorJSON(c, 500, "session_error")
-		return
-	}
+	a.setCookies(c, tokens.access, tokens.refresh)
 	c.JSON(201, user)
 }
 
@@ -180,16 +187,22 @@ func (a *App) login(c *gin.Context) {
 		return
 	}
 	var user User
-	if a.db.Where("username = ?", body.Username).First(&user).Error != nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.Password)) != nil {
+	err := a.db.WithContext(c.Request.Context()).Where("username = ?", body.Username).First(&user).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		authError(c, err)
+		return
+	}
+	if err != nil || len(body.Password) > 72 || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.Password)) != nil {
 		errorJSON(c, 401, "invalid_credentials")
 		return
 	}
 	// Serialize session creation with administrative password resets and bans.
 	// A login that verified an old password cannot escape a concurrent reset.
-	disabled := errors.New("account_disabled")
+	var tokens sessionTokens
 	changed := errors.New("credentials_changed")
-	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var account struct {
+			Account  string
 			Password string
 			Status   int
 		}
@@ -197,16 +210,17 @@ func (a *App) login(c *gin.Context) {
 			return err
 		}
 		if account.Status != 1 {
-			return disabled
+			return errDisabledAccount
 		}
-		if account.Password != user.PasswordHash {
+		if account.Account != user.Username || account.Password != user.PasswordHash {
 			return changed
 		}
-		return a.newSessionOn(tx, c, user.ID)
+		var err error
+		tokens, err = a.createSession(tx, user.ID)
+		return err
 	})
 	if err != nil {
-		a.clearCookies(c)
-		if errors.Is(err, disabled) {
+		if errors.Is(err, errDisabledAccount) {
 			errorJSON(c, 403, "account_disabled")
 		} else if errors.Is(err, changed) {
 			errorJSON(c, 401, "invalid_credentials")
@@ -215,6 +229,7 @@ func (a *App) login(c *gin.Context) {
 		}
 		return
 	}
+	a.setCookies(c, tokens.access, tokens.refresh)
 	c.JSON(200, user)
 }
 
@@ -234,42 +249,29 @@ func (a *App) refresh(c *gin.Context) {
 		errorJSON(c, 401, "invalid_session")
 		return
 	}
-	account, err := a.accountAccess(c.Request.Context(), uint(uid))
-	if err != nil {
-		errorJSON(c, 503, "auth_unavailable")
-		return
-	}
-	if account.Status != 1 {
-		a.clearCookies(c)
-		errorJSON(c, 403, "account_disabled")
-		return
-	}
-	access, err := a.signToken(uint(uid), claims.SessionID, "access", accessTTL)
+	tokens, err := a.issueTokens(uint(uid), claims.SessionID)
 	if err != nil {
 		errorJSON(c, 500, "session_error")
 		return
 	}
-	refresh, err := a.signToken(uint(uid), claims.SessionID, "refresh", refreshTTL)
-	if err != nil {
-		errorJSON(c, 500, "session_error")
-		return
-	}
-	err = a.db.Transaction(func(tx *gorm.DB) error {
-		var s Session
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&s, "id = ?", claims.SessionID).Error; err != nil {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
+	defer cancel()
+	err = a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		session, err := lockActiveSession(tx, uint(uid), claims.SessionID)
+		if err != nil {
 			return err
 		}
-		if s.UserID != uint(uid) || s.RevokedAt != nil || time.Now().After(s.ExpiresAt) || subtle.ConstantTimeCompare([]byte(s.RefreshHash), []byte(shaHex(raw))) != 1 {
-			return errors.New("invalid refresh")
+		if subtle.ConstantTimeCompare([]byte(session.RefreshHash), []byte(shaHex(raw))) != 1 {
+			return errInvalidSession
 		}
-		return tx.Model(&s).Updates(map[string]any{"refresh_hash": shaHex(refresh), "expires_at": time.Now().Add(refreshTTL)}).Error
+		return tx.Model(&session).Updates(map[string]any{"refresh_hash": shaHex(tokens.refresh), "expires_at": time.Now().Add(refreshTTL)}).Error
 	})
 	if err != nil {
-		a.clearCookies(c)
-		errorJSON(c, 401, "invalid_session")
+		// A stale parallel refresh must not clear the winning response's cookies.
+		authError(c, err)
 		return
 	}
-	a.setCookies(c, access, refresh)
+	a.setCookies(c, tokens.access, tokens.refresh)
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -289,11 +291,10 @@ func (a *App) logout(c *gin.Context) {
 	}
 	if sid != "" {
 		now := time.Now()
-		if a.db.Model(&Session{}).Where("id = ?", sid).Update("revoked_at", now).Error != nil {
+		if a.db.WithContext(c.Request.Context()).Model(&Session{}).Where("id = ?", sid).Update("revoked_at", now).Error != nil {
 			errorJSON(c, 503, "logout_failed")
 			return
 		}
-		a.retireSessions([]string{sid})
 	}
 	a.clearCookies(c)
 	c.JSON(200, gin.H{"ok": true})
@@ -333,42 +334,43 @@ func (a *App) updateMe(c *gin.Context) {
 			errorJSON(c, 400, "invalid_username")
 			return
 		}
-		updates["username"] = *body.Username
+		updates["account"], updates["nickname"] = *body.Username, *body.Username
 	}
 	if len(updates) == 0 {
 		errorJSON(c, 400, "empty_update")
 		return
 	}
-	var revoked []string
-	err := a.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&User{}).Where("id = ?", currentID(c)).Updates(updates).Error; err != nil {
+	var tokens sessionTokens
+	uid := currentID(c)
+	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockActiveSession(tx, uid, c.GetString("sessionID")); err != nil {
 			return err
 		}
-		if body.Username != nil {
-			if err := tx.Table("account").Where("id = ?", currentID(c)).Update("nickname", *body.Username).Error; err != nil {
-				return err
-			}
-		}
-		if body.Username != nil {
-			var err error
-			revoked, err = revokeSessions(tx, currentID(c))
+		if err := tx.Table("account").Where("id=?", uid).Updates(updates).Error; err != nil {
 			return err
 		}
-		return nil
+		if body.Username == nil {
+			return nil
+		}
+		if err := revokeSessions(tx, uid); err != nil {
+			return err
+		}
+		var err error
+		tokens, err = a.createSession(tx, uid)
+		return err
 	})
-	if err != nil {
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		errorJSON(c, 409, "update_failed")
 		return
 	}
-	a.retireSessions(revoked)
-	a.invalidateAuthor(currentID(c))
-	if body.Username != nil {
-		if a.newSession(c, currentID(c)) != nil {
-			a.clearCookies(c)
-			errorJSON(c, 503, "session_error")
-			return
-		}
+	if err != nil {
+		authError(c, err)
+		return
 	}
+	if body.Username != nil {
+		a.setCookies(c, tokens.access, tokens.refresh)
+	}
+	a.invalidateAuthor(uid)
 	a.me(c)
 }
 
@@ -391,19 +393,23 @@ func (a *App) changePassword(c *gin.Context) {
 		errorJSON(c, 500, "password_error")
 		return
 	}
-	var revoked []string
-	if err := a.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&User{}).Where("id = ?", u.ID).Update("password_hash", string(hash)).Error; err != nil {
+	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockActiveSession(tx, u.ID, c.GetString("sessionID")); err != nil {
 			return err
 		}
-		var err error
-		revoked, err = revokeSessions(tx, u.ID)
-		return err
-	}); err != nil {
-		errorJSON(c, 500, "password_error")
+		result := tx.Table("account").Where("id=? AND BINARY password=?", u.ID, u.PasswordHash).Update("password", string(hash))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errInvalidSession
+		}
+		return revokeSessions(tx, u.ID)
+	})
+	if err != nil {
+		authError(c, err)
 		return
 	}
-	a.retireSessions(revoked)
 	a.clearCookies(c)
 	c.JSON(200, gin.H{"ok": true})
 }

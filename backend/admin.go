@@ -17,16 +17,6 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Always read permissions from the authority, rather than trusting a token or
-// the session cache. Disabling an account takes effect for existing sessions.
-func (a *App) accountAccess(parent context.Context, id uint) (accountrepo.UserModel, error) {
-	ctx, cancel := context.WithTimeout(parent, a.state().cfg.DBTimeout)
-	defer cancel()
-	var u accountrepo.UserModel
-	err := a.db.WithContext(ctx).Select("id", "role", "status").First(&u, id).Error
-	return u, err
-}
-
 func (a *App) adminRoutes(r *gin.Engine) {
 	g := r.Group("/api/v1/admin", a.auth(), func(c *gin.Context) {
 		if c.GetString("userRole") != "admin" {
@@ -185,7 +175,6 @@ func (a *App) adminUpdateUser(c *gin.Context) {
 		}
 		updates["status"] = *body.Status
 	}
-	var revoked []string
 	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var u accountrepo.UserModel
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&u, id).Error; err != nil {
@@ -198,9 +187,7 @@ func (a *App) adminUpdateUser(c *gin.Context) {
 			return err
 		}
 		if body.Username != nil || (body.Status != nil && *body.Status != 1) {
-			var err error
-			revoked, err = revokeSessions(tx, id)
-			return err
+			return revokeSessions(tx, id)
 		}
 		return nil
 	})
@@ -208,7 +195,6 @@ func (a *App) adminUpdateUser(c *gin.Context) {
 		adminWriteError(c, err)
 		return
 	}
-	a.retireSessions(revoked)
 	a.invalidateAuthor(id)
 	log.Printf("admin actor=%d action=update_user target=%d", currentID(c), id)
 	c.JSON(200, gin.H{"ok": true, "reauthenticate": id == currentID(c) && body.Username != nil})
@@ -231,7 +217,6 @@ func (a *App) adminPassword(c *gin.Context) {
 		errorJSON(c, 503, "admin_unavailable")
 		return
 	}
-	var revoked []string
 	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var u accountrepo.UserModel
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&u, id).Error; err != nil {
@@ -240,15 +225,12 @@ func (a *App) adminPassword(c *gin.Context) {
 		if err := tx.Model(&u).Update("password", string(hash)).Error; err != nil {
 			return err
 		}
-		var err error
-		revoked, err = revokeSessions(tx, id)
-		return err
+		return revokeSessions(tx, id)
 	})
 	if err != nil {
 		adminWriteError(c, err)
 		return
 	}
-	a.retireSessions(revoked)
 	log.Printf("admin actor=%d action=reset_password target=%d", currentID(c), id)
 	c.JSON(200, gin.H{"ok": true, "reauthenticate": id == currentID(c)})
 }
