@@ -1,5 +1,5 @@
 import SparkMD5 from "spark-md5";
-import { api, json, type Video } from "./api";
+import { api, json, sessionSnapshot, type Video } from "./api";
 import { uploadChunk, uploadProgress } from "./upload";
 
 const CHUNK = 5 * 1024 * 1024;
@@ -60,9 +60,9 @@ async function sendMissing(
 
 // The API finds an unexpired session by owner, digest, size and chunk count.
 // Init may return a partially uploaded or already assembled file.
-export async function publishVideo(
+async function preparePublication(
   { file, title, description, cover }: Draft, signal: AbortSignal, report: Progress,
-): Promise<Video> {
+) {
   function deadline(ms = 30000) {
     signal.throwIfAborted();
     return AbortSignal.any([signal, AbortSignal.timeout(ms)]);
@@ -94,9 +94,48 @@ export async function publishVideo(
     });
     coverId = result.coverId;
   }
-  report("正在发布", 95);
-  return api<Video>("/videos", {
-    method: "POST", signal: deadline(),
-    body: json({ uploadId: id, title, description, coverId }),
-  });
+  return { id, body: json({ uploadId: id, title, description, coverId }) };
+}
+
+// Keep the final request only in this form. Repeating /uploads after a lost
+// success response could allocate a second upload for the same file.
+export type PublishRetry = {
+  pending?: { draft: Draft; accountVersion: number; id: string; body: string };
+};
+
+function uncertainResult(error: unknown) {
+  // A truncated 2xx response can also fail while reading or parsing JSON.
+  return error instanceof TypeError || error instanceof SyntaxError ||
+    (error instanceof Error && (error.name === "TimeoutError" ||
+      error.message === "HTTP 502" || error.message === "HTTP 504"));
+}
+
+export async function publishVideo(
+  draft: Draft, signal: AbortSignal, report: Progress, retry: PublishRetry = {},
+): Promise<Video> {
+  const { accountVersion } = sessionSnapshot();
+  const pending = retry.pending;
+  retry.pending = undefined;
+  if (pending && pending.accountVersion !== accountVersion) throw new Error("viewer_changed");
+  const resume = pending && pending.draft.file === draft.file && pending.draft.cover === draft.cover &&
+    pending.draft.title === draft.title && pending.draft.description === draft.description;
+  const { id, body } = resume ? pending : await preparePublication(draft, signal, report);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal.throwIfAborted();
+    if (sessionSnapshot().accountVersion !== accountVersion) throw new Error("viewer_changed");
+    report(attempt || resume ? "正在确认发布结果" : "正在发布", 95);
+    try {
+      return await api<Video>("/videos", {
+        method: "POST", headers: { "Idempotency-Key": id }, body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!uncertainResult(error)) throw error;
+    }
+  }
+  if (sessionSnapshot().accountVersion !== accountVersion) throw new Error("viewer_changed");
+  retry.pending = { draft: { ...draft }, accountVersion, id, body };
+  throw new Error("publish_unconfirmed");
 }

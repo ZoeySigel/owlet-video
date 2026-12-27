@@ -104,7 +104,7 @@ const draft = (size = 100) => ({
   title: "test", description: "sample", cover: null,
 });
 const result = data => ({ ok: true, status: 200, json: async () => data });
-function serveUpload(status) {
+function serveUpload(status, publish) {
   const requests = [];
   globalThis.fetch = async (path, init) => {
     const route = path.slice("/api/v1".length);
@@ -113,8 +113,10 @@ function serveUpload(status) {
       case "/uploads": return result({ id: "resumed" });
       case "/uploads/resumed": return result(status);
       case "/uploads/resumed/complete": return result({});
+      case "/covers": return result({ coverId: "staged.jpg" });
       case "/videos":
         assert.equal(JSON.parse(init.body).uploadId, "resumed");
+        if (publish) return publish(init);
         return result({ id: 7 });
       default: throw new Error("unexpected " + route);
     }
@@ -180,4 +182,97 @@ test("a publish race stops before creating another video", async () => {
   const requests = serveUpload({ uploaded: [], completed: true, published: true });
   await assert.rejects(publishVideo(draft(), new AbortController().signal, () => {}), /already_published/);
   assert.equal(requests.length, 2);
+});
+
+const assembled = { uploaded: [], completed: true, published: false };
+test("lost publish response retries the same request without staging another cover or video", async () => {
+  bindViewer(42);
+  const attempts = [];
+  const requests = serveUpload(assembled, init => {
+    attempts.push(init);
+    if (attempts.length === 1) throw new TypeError("connection lost");
+    return result({ id: 7 });
+  });
+  const video = await publishVideo({ ...draft(), cover: new File(["img"], "cover.jpg") },
+    new AbortController().signal, () => {});
+  assert.equal(video.id, 7);
+  assert.deepEqual(requests.map(r => r[1]), ["/uploads", "/uploads/resumed", "/covers", "/videos", "/videos"]);
+  for (const { headers } of attempts) {
+    assert.equal(headers.get("Idempotency-Key"), "resumed");
+    assert.equal(headers.get("X-Owlet-Viewer"), "42");
+  }
+  assert.equal(JSON.parse(attempts[0].body).coverId, "staged.jpg");
+  assert.equal(attempts[0].body, attempts[1].body);
+  assert.notEqual(attempts[0].signal, attempts[1].signal);
+});
+
+test("one automatic retry, then manual retry of an unchanged draft reuses the pending request", async () => {
+  const retry = {}, input = draft();
+  const send = () => publishVideo({ ...input }, new AbortController().signal, () => {}, retry);
+  const attempts = [];
+  const requests = serveUpload(assembled, init => {
+    attempts.push(init.body);
+    if (attempts.length <= 2) throw new DOMException("timeout", "TimeoutError");
+    return result({ id: 7 });
+  });
+  await assert.rejects(send(), /publish_unconfirmed/);
+  assert.equal(attempts.length, 2);
+  assert.equal((await send()).id, 7);
+  assert.equal(new Set(attempts).size, 1);
+  assert.deepEqual(requests.slice(2), Array(3).fill(["POST", "/videos"]));
+  assert.equal(retry.pending, undefined);
+});
+
+test("editing the draft discards an uncertain request", async () => {
+  const retry = {}, input = draft();
+  const send = () => publishVideo({ ...input }, new AbortController().signal, () => {}, retry);
+  serveUpload(assembled, () => { throw new TypeError("offline"); });
+  await assert.rejects(send(), /publish_unconfirmed/);
+  input.title = "revised";
+  const requests = serveUpload(assembled, init => {
+    assert.equal(JSON.parse(init.body).title, "revised");
+    return result({ id: 8 });
+  });
+  assert.equal((await send()).id, 8);
+  assert.deepEqual(requests[0], ["POST", "/uploads"]);
+});
+
+test("cancellation, account changes and explicit conflicts never retry a publish", async () => {
+  for (const reason of ["cancel", "switch", "conflict"]) {
+    bindViewer(42);
+    const controller = new AbortController();
+    const requests = serveUpload(assembled, () => {
+      if (reason === "conflict") return { ok: false, status: 409, json: async () => ({ error: "idempotency_conflict" }) };
+      if (reason === "cancel") controller.abort();
+      if (reason === "switch") bindViewer(43);
+      throw new TypeError("offline");
+    });
+    await assert.rejects(publishVideo(draft(), controller.signal, () => {}),
+      { cancel: /AbortError/, switch: /viewer_changed/, conflict: /idempotency_conflict/ }[reason]);
+    assert.equal(requests.length, 3);
+  }
+});
+
+test("a proxy failure or truncated success can leave a publication unconfirmed", async () => {
+  for (const response of [new Response("<html>", { status: 502 }), new Response("", { status: 504 }), new Response("{")]) {
+    let first = true;
+    const requests = serveUpload(assembled, () => {
+      if (first) { first = false; return response; }
+      return result({ id: 7 });
+    });
+    assert.equal((await publishVideo(draft(), new AbortController().signal, () => {})).id, 7);
+    assert.deepEqual(requests.slice(2), Array(2).fill(["POST", "/videos"]));
+  }
+});
+
+test("switching accounts after a timeout cannot replay the prior draft", async () => {
+  bindViewer(42);
+  const retry = {}, input = draft();
+  const send = () => publishVideo(input, new AbortController().signal, () => {}, retry);
+  const requests = serveUpload(assembled, () => { throw new TypeError("offline"); });
+  await assert.rejects(send(), /publish_unconfirmed/);
+  bindViewer(43);
+  await assert.rejects(send(), /viewer_changed/);
+  assert.equal(requests.length, 4);
+  assert.equal(retry.pending, undefined);
 });
