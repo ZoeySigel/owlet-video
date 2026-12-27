@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
 	"net/http"
 	"sort"
 	"strings"
@@ -534,24 +535,7 @@ func newMemoryRelationMessageWriter() *memoryRelationMessageWriter {
 	}
 }
 
-func (w *memoryRelationMessageWriter) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if _, exists := w.seen[eventID]; exists {
-		return nil, nil
-	}
-	w.seen[eventID] = struct{}{}
-	w.messages = append(w.messages, memoryRelationMessage{
-		UserID:  userID,
-		Type:    messageType,
-		Title:   title,
-		EventID: eventID,
-	})
-	return nil, nil
-}
-
-func (w *memoryRelationMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error) {
+func (w *memoryRelationMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (*applicationmessage.CreateResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

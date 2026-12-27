@@ -60,8 +60,8 @@ services:
       core-init: { condition: service_completed_successfully }
       mysql: { condition: service_healthy }
       redis: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
   worker:
+    restart: on-failure
     build: ./backend
     command: ["worker"]
     environment: *app-env
@@ -79,8 +79,6 @@ services:
     depends_on:
       storage-init: { condition: service_completed_successfully }
       mysql: { condition: service_healthy }
-      redis: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
   storage-init:
     image: alpine:3.21
     command: ["sh", "-c", "mkdir -p /data/media /data/tmp && chown -R 100:101 /data"]

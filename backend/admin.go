@@ -370,7 +370,7 @@ func (a *App) adminUpdateVideo(c *gin.Context) {
 			}
 		}
 		if v.Status == 2 {
-			return enqueue(tx, "video.published", map[string]any{"videoId": id, "userId": v.AuthorID})
+			return enqueueVideo(tx, id, uint(v.AuthorID))
 		}
 		return nil
 	})

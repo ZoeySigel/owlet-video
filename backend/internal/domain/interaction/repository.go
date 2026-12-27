@@ -11,7 +11,7 @@ type Repository interface {
 	// GetUserProfile 读取触发互动的用户展示资料。
 	GetUserProfile(ctx context.Context, userID int64) (*UserProfile, error)
 	// SetAction 设置点赞或收藏状态，并返回最新统计值。
-	SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*Action, int, int, error)
+	SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*Action, *VideoStat, int, error)
 	// CreateComment 创建评论并返回视频最新评论数。
 	CreateComment(ctx context.Context, comment *Comment) (*Comment, int, int, error)
 	// FindCommentByUserAndIdempotencyKey 用于评论创建接口的幂等重放。

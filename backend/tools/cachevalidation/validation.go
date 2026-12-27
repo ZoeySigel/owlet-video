@@ -262,14 +262,14 @@ func runCorrectness(ctx context.Context, f *fixture) ([]gateResult, error) {
 			return gates, err
 		}
 	}
-	if err = f.rdb.Del(ctx, fmt.Sprintf("video:card:v1:%d", c.Target), fmt.Sprintf("video:stat:v1:%d", c.Target)).Err(); err != nil {
+	if err = f.rdb.Del(ctx, fmt.Sprintf("video:card:v1:%d", c.Target), fmt.Sprintf("video:stat:v2:%d", c.Target)).Err(); err != nil {
 		return gates, err
 	}
 	if err = check("partial_cache_miss", compare(c.Pages[0], owner)); err != nil {
 		return gates, err
 	}
 	// Force actual entries to expire without making correctness qualification wait 15 minutes.
-	keys := []string{wholePageKey(requestFor(c.Pages[0], 20, 1)), fmt.Sprintf("video:card:v1:%d", c.Target), fmt.Sprintf("video:stat:v1:%d", c.Target)}
+	keys := []string{wholePageKey(requestFor(c.Pages[0], 20, 1)), fmt.Sprintf("video:card:v1:%d", c.Target), fmt.Sprintf("video:stat:v2:%d", c.Target)}
 	for _, key := range keys {
 		if err = f.rdb.PExpire(ctx, key, time.Millisecond).Err(); err != nil {
 			return gates, err

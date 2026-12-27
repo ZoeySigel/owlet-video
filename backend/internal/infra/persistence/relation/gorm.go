@@ -1,11 +1,11 @@
 package infrarelation
 
 import (
+	"context"
+	"errors"
 	domainaccount "github.com/ZoeySigel/owlet-video/backend/internal/domain/account"
 	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	infraaccount "github.com/ZoeySigel/owlet-video/backend/internal/infra/persistence/account"
-	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -45,10 +45,11 @@ func (r *Repository) SetFollow(ctx context.Context, userID int64, targetUserID i
 	var userStat RelationStatModel
 	var targetStat RelationStatModel
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockNormalUser(tx, userID); err != nil {
+		// Reciprocal follows must acquire account locks in the same order.
+		if err := lockNormalUser(tx, min(userID, targetUserID)); err != nil {
 			return err
 		}
-		if err := lockNormalUser(tx, targetUserID); err != nil {
+		if err := lockNormalUser(tx, max(userID, targetUserID)); err != nil {
 			return err
 		}
 

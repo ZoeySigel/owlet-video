@@ -1,14 +1,13 @@
 package infracache
 
 import (
-	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
-	applicationinteraction "github.com/ZoeySigel/owlet-video/backend/internal/application/interaction"
-	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
-	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
-	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	"context"
 	"encoding/json"
 	"fmt"
+	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
+	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
+	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
+	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,40 +19,24 @@ import (
 const hotWindowMinutes = 60
 const hotMinuteBucketTTL = 2 * time.Hour
 const hotWindowCacheTTL = 2 * time.Minute
-const actionStateTTL = 30 * 24 * time.Hour
-const actionStatTTL = 24 * time.Hour
 const actionStatJSONTTL = 15 * time.Second
-const actionStatCounterShardCount = 16
 const followingIndexKeyTTL = 30 * 24 * time.Hour
-
-type redisWatchCmdable interface {
-	redis.Cmdable
-	Pipeline() redis.Pipeliner
-	Watch(ctx context.Context, fn func(*redis.Tx) error, keys ...string) error
-}
-
-type redisActionStatReader interface {
-	HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd
-	Get(ctx context.Context, key string) *redis.StringCmd
-}
 
 type redisActionStatWriter interface {
 	Set(ctx context.Context, key string, value any, expiration time.Duration) *redis.StatusCmd
 }
 
 type redisStatCacheClient interface {
-	redisActionStatReader
-	redisActionStatWriter
 	MGet(ctx context.Context, keys ...string) *redis.SliceCmd
 }
 
 // FeedCache 使用 Redis 保存 Feed 查询结果。
 type FeedCache struct {
-	client redisWatchCmdable
+	client redis.Cmdable
 }
 
 // NewFeedCache 创建 Feed 结果缓存。
-func NewFeedCache(client redisWatchCmdable) *FeedCache {
+func NewFeedCache(client redis.Cmdable) *FeedCache {
 	return &FeedCache{client: client}
 }
 
@@ -169,24 +152,10 @@ func getStats(ctx context.Context, client redisStatCacheClient, videoIDs []int64
 		if err := json.Unmarshal(content, &stat); err != nil {
 			continue
 		}
-		if stat.VideoID <= 0 {
-			stat.VideoID = videoIDs[index]
+		if stat.VideoID != videoIDs[index] {
+			continue
 		}
 		stats[stat.VideoID] = &stat
-	}
-	for _, videoID := range videoIDs {
-		if stats[videoID] != nil {
-			continue
-		}
-		stat, ok, err := actionStatFromCache(ctx, client, videoID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		stats[videoID] = stat
-		_ = setActionStatJSON(ctx, client, feedStatKey(videoID), stat)
 	}
 	inframetrics.ObserveCacheRead("stat", len(videoIDs), len(stats), nil)
 	return stats, nil
@@ -433,264 +402,12 @@ func (c *FeedCache) listHotWindowPage(ctx context.Context, windowKey string, off
 	return items, nil
 }
 
-// SetActionState 写入 Redis 行为状态和实时计数，供点赞收藏接口快速返回。
-func (c *FeedCache) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
-	actionType, err := domaininteraction.NormalizeActionType(actionType)
-	if err != nil {
-		return nil, err
-	}
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-
-	actionKey := interactionActionKey(userID, videoID, actionType)
-	counterBaseKey := interactionStatCounterBaseKey(videoID)
-	counterShardKey := interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(userID))
-	jsonKey := feedStatKey(videoID)
-	targetStatus := domaininteraction.ActionStatusCanceled
-	if active {
-		targetStatus = domaininteraction.ActionStatusActive
-	}
-
-	var result *applicationinteraction.ActionStateResult
-	err = c.client.Watch(ctx, func(tx *redis.Tx) error {
-		values, err := tx.HGetAll(ctx, actionKey).Result()
-		if err != nil {
-			return err
-		}
-
-		storedStatus, _ := strconv.Atoi(values["status"])
-		storedIDKey := values["idempotency_key"]
-		effectiveActive := active
-		effectiveStatus := targetStatus
-		delta := 0
-		if storedIDKey == idempotencyKey && idempotencyKey != "" {
-			effectiveActive = storedStatus == domaininteraction.ActionStatusActive
-			effectiveStatus = storedStatus
-			delta = 0
-		} else {
-			if storedStatus == 0 {
-				if active {
-					delta = 1
-				}
-			} else if storedStatus != targetStatus {
-				if active {
-					delta = 1
-				} else {
-					delta = -1
-				}
-			}
-		}
-
-		baseStat := actionStatBaseInit(videoID, initialStat)
-
-		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.HSet(ctx, actionKey, map[string]any{
-				"status":          effectiveStatus,
-				"idempotency_key": idempotencyKey,
-				"updated_at":      time.Now().UTC().Format(time.RFC3339Nano),
-			})
-			pipe.Expire(ctx, actionKey, actionStateTTL)
-			queueActionStatBaseInit(ctx, pipe, counterBaseKey, baseStat)
-			pipe.Expire(ctx, counterBaseKey, actionStatTTL)
-			if delta != 0 {
-				pipe.HIncrBy(ctx, counterShardKey, interactionStatField(actionType), int64(delta))
-			}
-			pipe.Expire(ctx, counterShardKey, actionStatTTL)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-
-		result = &applicationinteraction.ActionStateResult{
-			VideoID:        videoID,
-			ActionType:     actionType,
-			Active:         effectiveActive,
-			Delta:          delta,
-			IdempotencyKey: idempotencyKey,
-		}
-		return nil
-	}, actionKey)
-	if err != nil {
-		return nil, err
-	}
-
-	stat, err := actionStat(ctx, c.client, counterBaseKey, interactionStatCounterShardKeys(videoID), jsonKey, videoID, initialStat)
-	if err != nil {
-		return nil, err
-	}
-	result.LikeCount = stat.LikeCount
-	result.FavoriteCount = stat.FavoriteCount
-	_ = setActionStatJSON(ctx, c.client, jsonKey, stat)
-	return result, nil
-}
-
-func actionStat(ctx context.Context, client redisActionStatReader, counterBaseKey string, counterShardKeys []string, jsonKey string, videoID int64, initialStat *domaininteraction.VideoStat) (*domainfeed.FeedStat, error) {
-	stat, _, err := actionStatWithPresence(ctx, client, counterBaseKey, counterShardKeys, jsonKey, videoID, initialStat)
-	if err != nil {
-		return nil, err
-	}
-	if stat == nil {
-		return &domainfeed.FeedStat{VideoID: videoID}, nil
-	}
-	return stat, nil
-}
-
-func actionStatFromCache(ctx context.Context, client redisActionStatReader, videoID int64) (*domainfeed.FeedStat, bool, error) {
-	return actionStatWithPresence(ctx, client, interactionStatCounterBaseKey(videoID), interactionStatCounterShardKeys(videoID), feedStatKey(videoID), videoID, nil)
-}
-
-func actionStatWithPresence(ctx context.Context, client redisActionStatReader, counterBaseKey string, counterShardKeys []string, jsonKey string, videoID int64, initialStat *domaininteraction.VideoStat) (*domainfeed.FeedStat, bool, error) {
-	stat := &domainfeed.FeedStat{VideoID: videoID}
-	found := false
-	values, err := client.HGetAll(ctx, counterBaseKey).Result()
-	if err != nil {
-		return nil, false, err
-	}
-	if len(values) > 0 {
-		applyActionStatFields(stat, values)
-		found = true
-	} else {
-		fallbackStat, ok, err := actionStatFallback(ctx, client, jsonKey, videoID, initialStat)
-		if err != nil {
-			return nil, false, err
-		}
-		if ok {
-			stat = fallbackStat
-			found = true
-		}
-	}
-	shardFound, err := applyActionStatShardDeltas(ctx, client, stat, counterShardKeys)
-	if err != nil {
-		return nil, false, err
-	}
-	found = found || shardFound
-	if !found {
-		return nil, false, nil
-	}
-	return stat, true, nil
-}
-
-func actionStatFallback(ctx context.Context, client redisActionStatReader, jsonKey string, videoID int64, initialStat *domaininteraction.VideoStat) (*domainfeed.FeedStat, bool, error) {
-	stat := &domainfeed.FeedStat{VideoID: videoID}
-	content, err := client.Get(ctx, jsonKey).Bytes()
-	if err == redis.Nil {
-		if initialStat != nil {
-			stat.LikeCount = initialStat.LikeCount
-			stat.CommentCount = initialStat.CommentCount
-			stat.FavoriteCount = initialStat.FavoriteCount
-			return stat, true, nil
-		}
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if err := json.Unmarshal(content, stat); err != nil {
-		return nil, false, nil
-	}
-	if stat.VideoID <= 0 {
-		stat.VideoID = videoID
-	}
-	return stat, true, nil
-}
-
-func actionStatBaseInit(videoID int64, initialStat *domaininteraction.VideoStat) *domaininteraction.VideoStat {
-	if initialStat != nil {
-		return initialStat
-	}
-	return &domaininteraction.VideoStat{VideoID: videoID}
-}
-
-func queueActionStatBaseInit(ctx context.Context, pipe redis.Pipeliner, counterBaseKey string, initialStat *domaininteraction.VideoStat) {
-	stat := &domaininteraction.VideoStat{}
-	if initialStat != nil {
-		stat = initialStat
-	}
-	pipe.HSetNX(ctx, counterBaseKey, "like_count", stat.LikeCount)
-	pipe.HSetNX(ctx, counterBaseKey, "comment_count", stat.CommentCount)
-	pipe.HSetNX(ctx, counterBaseKey, "favorite_count", stat.FavoriteCount)
-}
-
 func setActionStatJSON(ctx context.Context, client redisActionStatWriter, jsonKey string, stat *domainfeed.FeedStat) error {
 	content, err := json.Marshal(stat)
 	if err != nil {
 		return err
 	}
 	return client.Set(ctx, jsonKey, content, actionStatJSONTTL).Err()
-}
-
-func applyActionStatShardDeltas(ctx context.Context, client redisActionStatReader, stat *domainfeed.FeedStat, shardKeys []string) (bool, error) {
-	if stat == nil || len(shardKeys) == 0 {
-		return false, nil
-	}
-
-	shardValues, err := loadActionStatShardValues(ctx, client, shardKeys)
-	if err != nil {
-		return false, err
-	}
-	found := false
-	likeDelta := 0
-	favoriteDelta := 0
-	for _, values := range shardValues {
-		if len(values) > 0 {
-			found = true
-		}
-		likeDelta += actionStatFieldInt(values, "like_count")
-		favoriteDelta += actionStatFieldInt(values, "favorite_count")
-	}
-	stat.LikeCount = clampRedisCount(stat.LikeCount + likeDelta)
-	stat.FavoriteCount = clampRedisCount(stat.FavoriteCount + favoriteDelta)
-	return found, nil
-}
-
-func loadActionStatShardValues(ctx context.Context, client redisActionStatReader, shardKeys []string) ([]map[string]string, error) {
-	type pipelineProvider interface {
-		Pipeline() redis.Pipeliner
-	}
-
-	if provider, ok := client.(pipelineProvider); ok {
-		pipe := provider.Pipeline()
-		cmds := make([]*redis.MapStringStringCmd, 0, len(shardKeys))
-		for _, key := range shardKeys {
-			cmds = append(cmds, pipe.HGetAll(ctx, key))
-		}
-		if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-			return nil, err
-		}
-		values := make([]map[string]string, 0, len(cmds))
-		for _, cmd := range cmds {
-			value, err := cmd.Result()
-			if err != nil && err != redis.Nil {
-				return nil, err
-			}
-			values = append(values, value)
-		}
-		return values, nil
-	}
-
-	values := make([]map[string]string, 0, len(shardKeys))
-	for _, key := range shardKeys {
-		value, err := client.HGetAll(ctx, key).Result()
-		if err != nil {
-			return nil, err
-		}
-		values = append(values, value)
-	}
-	return values, nil
-}
-
-func applyActionStatFields(stat *domainfeed.FeedStat, values map[string]string) {
-	if stat == nil {
-		return
-	}
-	stat.LikeCount = actionStatFieldInt(values, "like_count")
-	stat.CommentCount = actionStatFieldInt(values, "comment_count")
-	stat.FavoriteCount = actionStatFieldInt(values, "favorite_count")
-}
-
-func actionStatFieldInt(values map[string]string, field string) int {
-	value, _ := strconv.Atoi(values[field])
-	return value
 }
 
 func cacheKeys(videoIDs []int64, build func(int64) string) []string {
@@ -706,7 +423,7 @@ func feedCardKey(videoID int64) string {
 }
 
 func feedStatKey(videoID int64) string {
-	return fmt.Sprintf("video:stat:v1:%d", videoID)
+	return fmt.Sprintf("video:stat:v2:%d", videoID)
 }
 
 func followingInboxKey(userID int64) string {
@@ -766,51 +483,6 @@ func sortFeedPageItemsByTimeline(items []*domainfeed.FeedPageItem) {
 		}
 		return items[i].PublishedAt.After(items[j].PublishedAt)
 	})
-}
-
-func interactionActionKey(userID int64, videoID int64, actionType string) string {
-	return fmt.Sprintf("interaction:action:v1:%d:%d:%s", userID, videoID, strings.ToLower(actionType))
-}
-
-func interactionStatCounterKey(videoID int64) string {
-	return fmt.Sprintf("video:stat:counter:v1:%d", videoID)
-}
-
-func interactionStatCounterBaseKey(videoID int64) string {
-	return fmt.Sprintf("%s:base", interactionStatCounterKey(videoID))
-}
-
-func interactionStatCounterShardKey(videoID int64, shard int) string {
-	return fmt.Sprintf("%s:shard:%02d", interactionStatCounterKey(videoID), shard)
-}
-
-func interactionStatCounterShardKeys(videoID int64) []string {
-	keys := make([]string, 0, actionStatCounterShardCount)
-	for shard := 0; shard < actionStatCounterShardCount; shard++ {
-		keys = append(keys, interactionStatCounterShardKey(videoID, shard))
-	}
-	return keys
-}
-
-func interactionStatCounterShardIndex(userID int64) int {
-	if userID <= 0 {
-		return 0
-	}
-	return int(userID % actionStatCounterShardCount)
-}
-
-func interactionStatField(actionType string) string {
-	if actionType == domaininteraction.ActionTypeLike {
-		return "like_count"
-	}
-	return "favorite_count"
-}
-
-func clampRedisCount(value int) int {
-	if value < 0 {
-		return 0
-	}
-	return value
 }
 
 func hotMinuteKey(at time.Time) string {

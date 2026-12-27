@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
 	"net/http"
 	"sort"
 	"strconv"
@@ -79,13 +80,6 @@ type memoryHotScoreRecorder struct {
 	mu     sync.Mutex
 	scores map[int64]int
 	events []int
-}
-
-type memoryActionPipeline struct {
-	mu     sync.Mutex
-	states map[string]*applicationinteraction.ActionStateResult
-	stats  map[int64]memoryInteractionStat
-	events []*applicationinteraction.ActionChangedEvent
 }
 
 type memoryInteractionMessageWriter struct {
@@ -186,19 +180,19 @@ func (r *memoryInteractionRepo) GetUserProfile(ctx context.Context, userID int64
 }
 
 // SetAction 模拟点赞/收藏状态变更，并维护对应计数。
-func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, int, int, error) {
+func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, *domaininteraction.VideoStat, int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if !r.videoPublished(videoID) {
-		return nil, 0, 0, domaininteraction.ErrVideoNotFound
+		return nil, nil, 0, domaininteraction.ErrVideoNotFound
 	}
 
 	key := memoryInteractionActionKey(userID, videoID, actionType)
 	action, exists := r.actions[key]
 	if exists && idempotencyKey != "" && action.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
 		// 幂等键命中时直接返回当前状态和计数，模拟真实仓储重放逻辑。
-		return cloneInteractionAction(action), r.actionCount(videoID, actionType), 0, nil
+		return cloneInteractionAction(action), r.snapshot(videoID), 0, nil
 	}
 
 	nextStatus := domaininteraction.ActionStatusCanceled
@@ -224,7 +218,7 @@ func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, vid
 			delta = 1
 			r.addActionCount(videoID, actionType, 1)
 		}
-		return cloneInteractionAction(action), r.actionCount(videoID, actionType), delta, nil
+		return cloneInteractionAction(action), r.snapshot(videoID), delta, nil
 	}
 
 	if action.Status != nextStatus {
@@ -239,7 +233,7 @@ func (r *memoryInteractionRepo) SetAction(ctx context.Context, userID int64, vid
 	action.Status = nextStatus
 	action.IdempotencyKey = strings.TrimSpace(idempotencyKey)
 	action.UpdatedAt = time.Now()
-	return cloneInteractionAction(action), r.actionCount(videoID, actionType), delta, nil
+	return cloneInteractionAction(action), r.snapshot(videoID), delta, nil
 }
 
 // CreateComment 模拟评论创建，并维护视频评论数和评论幂等索引。
@@ -551,56 +545,6 @@ func TestInteractionMessageWriter(t *testing.T) {
 	}
 }
 
-// TestInteractionAsyncActionPipeline 覆盖点赞收藏先写快速状态，再由事件 Worker 落库。
-func TestInteractionAsyncActionPipeline(t *testing.T) {
-	repo := newMemoryInteractionRepo()
-	recorder := newMemoryHotScoreRecorder()
-	pipeline := newMemoryActionPipeline()
-	service := applicationinteraction.New(
-		repo,
-		applicationinteraction.WithHotScoreRecorder(recorder),
-		applicationinteraction.WithAsyncActionPipeline(pipeline, pipeline),
-	)
-
-	liked, err := service.Like(context.Background(), 42, 1001, "like-async-1")
-	if err != nil {
-		t.Fatalf("like: %v", err)
-	}
-	if !liked.Active || liked.LikeCount != 1 {
-		t.Fatalf("unexpected async like result: %+v", liked)
-	}
-	if repo.ActionCountForTest(1001, domaininteraction.ActionTypeLike) != 0 {
-		t.Fatalf("repo should not be updated before worker")
-	}
-	if pipeline.EventCount() != 1 {
-		t.Fatalf("unexpected event count: %d", pipeline.EventCount())
-	}
-
-	replayed, err := service.Like(context.Background(), 42, 1001, "like-async-1")
-	if err != nil {
-		t.Fatalf("like replay: %v", err)
-	}
-	if replayed.LikeCount != 1 || pipeline.EventCount() != 1 {
-		t.Fatalf("unexpected async replay: result=%+v events=%d", replayed, pipeline.EventCount())
-	}
-
-	replayedUnlike, err := service.Unlike(context.Background(), 42, 1001, "like-async-1")
-	if err != nil {
-		t.Fatalf("unlike replay: %v", err)
-	}
-	if !replayedUnlike.Active || replayedUnlike.LikeCount != 1 || pipeline.EventCount() != 1 {
-		t.Fatalf("unexpected async reverse replay: result=%+v events=%d", replayedUnlike, pipeline.EventCount())
-	}
-
-	worker := applicationinteraction.NewActionWorker(repo, pipeline)
-	if err := worker.Start(context.Background()); err != nil {
-		t.Fatalf("start worker: %v", err)
-	}
-	if repo.ActionCountForTest(1001, domaininteraction.ActionTypeLike) != 1 {
-		t.Fatalf("repo should be updated by worker")
-	}
-}
-
 // newInteractionRouter 只装配互动相关 RESTful 路由。
 func newInteractionRouter(t *testing.T) (*gin.Engine, *infrajwt.Manager) {
 	t.Helper()
@@ -648,19 +592,9 @@ func (r *memoryInteractionRepo) addActionCount(videoID int64, actionType string,
 	r.stats[videoID] = stat
 }
 
-// actionCount 根据行为类型返回当前点赞数或收藏数。
-func (r *memoryInteractionRepo) actionCount(videoID int64, actionType string) int {
+func (r *memoryInteractionRepo) snapshot(videoID int64) *domaininteraction.VideoStat {
 	stat := r.stats[videoID]
-	if actionType == domaininteraction.ActionTypeLike {
-		return stat.LikeCount
-	}
-	return stat.FavoriteCount
-}
-
-func (r *memoryInteractionRepo) ActionCountForTest(videoID int64, actionType string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.actionCount(videoID, actionType)
+	return &domaininteraction.VideoStat{VideoID: videoID, LikeCount: stat.LikeCount, FavoriteCount: stat.FavoriteCount, CommentCount: stat.CommentCount}
 }
 
 // memoryInteractionActionKey 模拟 user_id + video_id + action_type 唯一索引。
@@ -742,32 +676,11 @@ func (r *memoryHotScoreRecorder) EventCount() int {
 	return len(r.events)
 }
 
-func newMemoryActionPipeline() *memoryActionPipeline {
-	return &memoryActionPipeline{
-		states: map[string]*applicationinteraction.ActionStateResult{},
-		stats:  map[int64]memoryInteractionStat{},
-		events: []*applicationinteraction.ActionChangedEvent{},
-	}
-}
-
 func newMemoryInteractionMessageWriter() *memoryInteractionMessageWriter {
 	return &memoryInteractionMessageWriter{messages: []memoryInteractionMessage{}}
 }
 
-func (w *memoryInteractionMessageWriter) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	w.messages = append(w.messages, memoryInteractionMessage{
-		UserID:  userID,
-		Type:    messageType,
-		Title:   title,
-		EventID: eventID,
-	})
-	return nil, nil
-}
-
-func (w *memoryInteractionMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error) {
+func (w *memoryInteractionMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (*applicationmessage.CreateResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -791,94 +704,3 @@ func (w *memoryInteractionMessageWriter) Messages() []memoryInteractionMessage {
 	copy(items, w.messages)
 	return items
 }
-
-func (p *memoryActionPipeline) SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*applicationinteraction.ActionStateResult, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	key := memoryInteractionActionKey(userID, videoID, actionType)
-	state := p.states[key]
-	if _, exists := p.stats[videoID]; !exists && initialStat != nil {
-		p.stats[videoID] = memoryInteractionStat{
-			LikeCount:     initialStat.LikeCount,
-			CommentCount:  initialStat.CommentCount,
-			FavoriteCount: initialStat.FavoriteCount,
-		}
-	}
-	delta := 0
-	if state == nil {
-		if active {
-			delta = 1
-		}
-	} else if state.Active != active {
-		if active {
-			delta = 1
-		} else {
-			delta = -1
-		}
-	}
-	effectiveActive := active
-	if state != nil && idempotencyKey != "" && state.IdempotencyKey == strings.TrimSpace(idempotencyKey) {
-		effectiveActive = state.Active
-		delta = 0
-	}
-
-	stat := p.stats[videoID]
-	if actionType == domaininteraction.ActionTypeLike {
-		stat.LikeCount = clampMemoryCount(stat.LikeCount + delta)
-	} else {
-		stat.FavoriteCount = clampMemoryCount(stat.FavoriteCount + delta)
-	}
-	p.stats[videoID] = stat
-
-	result := &applicationinteraction.ActionStateResult{
-		VideoID:        videoID,
-		ActionType:     actionType,
-		Active:         effectiveActive,
-		LikeCount:      stat.LikeCount,
-		FavoriteCount:  stat.FavoriteCount,
-		Delta:          delta,
-		IdempotencyKey: strings.TrimSpace(idempotencyKey),
-	}
-	p.states[key] = result
-	return cloneActionStateResult(result), nil
-}
-
-func (p *memoryActionPipeline) PublishActionChanged(ctx context.Context, event *applicationinteraction.ActionChangedEvent) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	cloned := *event
-	p.events = append(p.events, &cloned)
-	return nil
-}
-
-func (p *memoryActionPipeline) ConsumeActionChanged(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
-	p.mu.Lock()
-	events := make([]*applicationinteraction.ActionChangedEvent, 0, len(p.events))
-	for _, event := range p.events {
-		cloned := *event
-		events = append(events, &cloned)
-	}
-	p.mu.Unlock()
-
-	for _, event := range events {
-		if err := handler(ctx, event); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (p *memoryActionPipeline) EventCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.events)
-}
-
-func cloneActionStateResult(result *applicationinteraction.ActionStateResult) *applicationinteraction.ActionStateResult {
-	cloned := *result
-	return &cloned
-}
-
-var _ domaininteraction.Repository = (*memoryInteractionRepo)(nil)

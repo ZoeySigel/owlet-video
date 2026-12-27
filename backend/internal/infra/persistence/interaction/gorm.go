@@ -1,12 +1,12 @@
 package infrainteraction
 
 import (
+	"context"
+	"errors"
 	domainaccount "github.com/ZoeySigel/owlet-video/backend/internal/domain/account"
 	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
 	domainvideo "github.com/ZoeySigel/owlet-video/backend/internal/domain/video"
 	infravideo "github.com/ZoeySigel/owlet-video/backend/internal/infra/persistence/video"
-	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -96,95 +96,60 @@ func (r *Repository) GetUserProfile(ctx context.Context, userID int64) (*domaini
 }
 
 // SetAction 写入点赞或收藏状态，并在同一事务内维护视频统计计数。
-func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, int, int, error) {
+func (r *Repository) SetAction(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*domaininteraction.Action, *domaininteraction.VideoStat, int, error) {
 	actionType, err := domaininteraction.NormalizeActionType(actionType)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, nil, 0, err
 	}
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-
+	key := strings.TrimSpace(idempotencyKey)
 	var action ActionModel
-	var count int
-	var statDelta int
+	var stat infravideo.VideoStatModel
+	delta := 0
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 先锁定公开视频，保证互动只发生在可互动的视频上。
+		// The publication lock also serializes the missing-row case. Use the
+		// same lock order for likes and favorites, including replays.
 		if err := lockPublishedVideo(tx, videoID); err != nil {
 			return err
 		}
-
-		// 锁定用户在该视频上的同类行为记录，避免并发请求同时改计数。
-		findErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("user_id = ? AND video_id = ? AND action_type = ?", userID, videoID, actionType).
-			Take(&action).
-			Error
-		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
-			return findErr
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("video_id = ?", videoID).Take(&stat).Error; err != nil {
+			return err
 		}
-
-		delta := 0
-		nextStatus := actionStatusFromActive(active)
-		if errors.Is(findErr, gorm.ErrRecordNotFound) {
-			// 首次 DELETE 会创建取消态记录，保证后续 PUT/DELETE 都有稳定幂等基准。
-			action = ActionModel{
-				UserID:         userID,
-				VideoID:        videoID,
-				ActionType:     actionType,
-				Status:         nextStatus,
-				IdempotencyKey: idempotencyKeyPtr(idempotencyKey),
-			}
-			if err := tx.Create(&action).Error; err != nil {
-				return err
-			}
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND video_id = ? AND action_type = ?", userID, videoID, actionType).Take(&action).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			action = ActionModel{UserID: userID, VideoID: videoID, ActionType: actionType, Status: domaininteraction.ActionStatusCanceled}
+		} else if err != nil {
+			return err
+		} else if key != "" && key == idempotencyKeyValue(action.IdempotencyKey) {
+			return nil
+		}
+		if action.Status != actionStatusFromActive(active) {
+			delta = -1
 			if active {
 				delta = 1
 			}
-		} else {
-			// 同一幂等键直接返回当前计数，避免客户端重试重复变更统计。
-			if idempotencyKey != "" && idempotencyKeyValue(action.IdempotencyKey) == idempotencyKey {
-				currentCount, err := currentActionCount(tx, videoID, actionType)
-				if err != nil {
-					return err
-				}
-				count = currentCount
-				return nil
-			}
-
-			// 只有状态真正变化时才更新 video_stat，重复 PUT 或 DELETE 保持计数稳定。
-			previousStatus := action.Status
-			previousIdempotencyKey := idempotencyKeyValue(action.IdempotencyKey)
-			if action.Status != nextStatus {
-				if active {
-					delta = 1
-				} else {
-					delta = -1
-				}
-			}
-			action.Status = nextStatus
-			action.IdempotencyKey = idempotencyKeyPtr(idempotencyKey)
-			if previousStatus != nextStatus || previousIdempotencyKey != idempotencyKey {
-				if err := tx.Save(&action).Error; err != nil {
-					return err
-				}
-			}
-		}
-
-		if delta == 0 {
-			currentCount, err := currentActionCount(tx, videoID, actionType)
-			if err != nil {
-				return err
-			}
-			count = currentCount
+		} else if action.ID != 0 && key == idempotencyKeyValue(action.IdempotencyKey) {
 			return nil
 		}
-
-		count, err = updateActionStat(tx, videoID, actionType, delta)
-		statDelta = delta
-		return err
+		action.Status = actionStatusFromActive(active)
+		action.IdempotencyKey = idempotencyKeyPtr(key)
+		if err := tx.Save(&action).Error; err != nil {
+			return err
+		}
+		if delta == 0 {
+			return nil
+		}
+		if actionType == domaininteraction.ActionTypeLike {
+			stat.LikeCount = max(0, stat.LikeCount+delta)
+		} else {
+			stat.FavoriteCount = max(0, stat.FavoriteCount+delta)
+		}
+		return tx.Save(&stat).Error
 	})
 	if err != nil {
-		return nil, 0, 0, mapVideoError(err)
+		return nil, nil, 0, mapVideoError(err)
 	}
-	return restoreAction(action), count, statDelta, nil
+	return restoreAction(action), &domaininteraction.VideoStat{VideoID: videoID, LikeCount: stat.LikeCount, CommentCount: stat.CommentCount, FavoriteCount: stat.FavoriteCount}, delta, nil
 }
 
 // actionStatusFromActive 将接口目标状态转换为数据库状态枚举。
@@ -408,22 +373,6 @@ func lockPublishedVideo(tx *gorm.DB, videoID int64) error {
 		Take(&video).
 		Error
 	return mapVideoError(err)
-}
-
-// updateActionStat 根据行为类型选择要更新的统计字段。
-func updateActionStat(tx *gorm.DB, videoID int64, actionType string, delta int) (int, error) {
-	if actionType == domaininteraction.ActionTypeLike {
-		return updateVideoStatCounter(tx, videoID, "like_count", delta)
-	}
-	return updateVideoStatCounter(tx, videoID, "favorite_count", delta)
-}
-
-// currentActionCount 根据行为类型读取当前统计值。
-func currentActionCount(tx *gorm.DB, videoID int64, actionType string) (int, error) {
-	if actionType == domaininteraction.ActionTypeLike {
-		return currentVideoStatCounter(tx, videoID, "like_count")
-	}
-	return currentVideoStatCounter(tx, videoID, "favorite_count")
 }
 
 // updateVideoStatCounter 锁定 video_stat 后更新计数，避免并发写丢失。

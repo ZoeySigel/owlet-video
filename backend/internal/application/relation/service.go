@@ -1,14 +1,15 @@
 package applicationrelation
 
 import (
-	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
-	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
-	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
+	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
+	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
+	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	"strings"
 	"time"
 )
@@ -36,14 +37,8 @@ type FollowFeedBackfiller interface {
 
 type Option func(*Service)
 
-// MessageWriter 写入关注触发的站内消息。
 type MessageWriter interface {
-	CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error)
-}
-
-// ActorMessageWriter 可在关注消息里携带触发用户资料。
-type ActorMessageWriter interface {
-	CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error)
+	CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (*applicationmessage.CreateResult, error)
 }
 
 // FollowResult 是关注或取关后的关系状态和计数。
@@ -173,39 +168,24 @@ func (s *Service) notifyFollow(ctx context.Context, userID int64, targetUserID i
 	}
 	eventID := fmt.Sprintf("relation:follow:%d:%d", targetUserID, userID)
 	actor, _ := s.repo.GetUserProfile(ctx, userID)
-	if writer, ok := s.messageWriter.(ActorMessageWriter); ok {
-		actorNickname := ""
-		actorAvatarURL := ""
-		if actor != nil {
-			actorNickname = actor.Nickname
-			actorAvatarURL = actor.AvatarURL
-		}
-		_, _ = writer.CreateFromActorEvent(
-			ctx,
-			targetUserID,
-			domainmessage.TypeFollow,
-			"新增关注",
-			"关注了你",
-			eventID,
-			eventID,
-			userID,
-			actorNickname,
-			actorAvatarURL,
-		)
-		return
+
+	actorNickname := ""
+	actorAvatarURL := ""
+	if actor != nil {
+		actorNickname = actor.Nickname
+		actorAvatarURL = actor.AvatarURL
 	}
-	actorName := fmt.Sprintf("用户 %d", userID)
-	if actor != nil && actor.Nickname != "" {
-		actorName = actor.Nickname
-	}
-	_, _ = s.messageWriter.CreateFromEvent(
+	_, _ = s.messageWriter.CreateFromActorEvent(
 		ctx,
 		targetUserID,
 		domainmessage.TypeFollow,
 		"新增关注",
-		fmt.Sprintf("%s 关注了你", actorName),
+		"关注了你",
 		eventID,
 		eventID,
+		userID,
+		actorNickname,
+		actorAvatarURL,
 	)
 }
 

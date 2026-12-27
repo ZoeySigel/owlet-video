@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"math/rand/v2"
@@ -10,26 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
+	mq "github.com/ZoeySigel/owlet-video/backend/internal/infra/mq"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"gorm.io/gorm"
 )
-
-type event struct {
-	ID   string         `json:"id"`
-	Kind string         `json:"kind"`
-	Data map[string]any `json:"data"`
-}
-
-func enqueue(tx *gorm.DB, kind string, data map[string]any) error {
-	e := event{ID: uuid.NewString(), Kind: kind, Data: data}
-	b, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	return tx.Create(&Outbox{ID: e.ID, Kind: kind, Payload: b}).Error
-}
-func eventUint(e event, key string) uint { n, _ := e.Data[key].(float64); return uint(n) }
 
 func declareBroker(ch *amqp.Channel) error {
 	if err := ch.ExchangeDeclare("owlet.events", "topic", true, false, false, false, nil); err != nil {
@@ -55,13 +37,11 @@ func declareBroker(ch *amqp.Channel) error {
 
 // Reconnect extension outbox broker sessions with capped exponential backoff.
 func (a *App) runWorker(ctx context.Context) error {
-	work, cancel := context.WithCancel(ctx)
-	defer cancel()
 	delay := time.Second
-	for work.Err() == nil {
+	for ctx.Err() == nil {
 		started := time.Now()
-		err := a.runBrokerSession(work)
-		if work.Err() != nil {
+		err := a.runBrokerSession(ctx)
+		if ctx.Err() != nil {
 			return nil
 		}
 		if err == nil {
@@ -74,7 +54,7 @@ func (a *App) runWorker(ctx context.Context) error {
 		log.Printf("broker session unavailable; retrying in %s", wait)
 		timer := time.NewTimer(wait)
 		select {
-		case <-work.Done():
+		case <-ctx.Done():
 			timer.Stop()
 			return nil
 		case <-timer.C:
@@ -137,88 +117,16 @@ func (a *App) runBrokerSession(ctx context.Context) error {
 	}
 	select {
 	case <-ctx.Done():
-		cancel()
-		_ = conn.Close()
-		wg.Wait()
-		return nil
-	case err := <-errCh:
-		cancel()
-		_ = conn.Close()
-		wg.Wait()
-		return err
+		err = nil
+	case err = <-errCh:
 	}
+	cancel()
+	_ = conn.CloseDeadline(time.Now().Add(3 * time.Second))
+	wg.Wait()
+	return err
 }
 
-const outboxBatchSize = 128
 const eventConsumers = 4
-
-// Confirm the entire bounded batch before marking rows published. Uncertain
-// batches are retried; the consumers deduplicate by event and command IDs.
-func (a *App) publishOutbox(ctx context.Context, conn *amqp.Connection, ch *amqp.Channel, confirm <-chan amqp.Confirmation) error {
-	returned := ch.NotifyReturn(make(chan amqp.Return, outboxBatchSize))
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		var rows []Outbox
-		if err := a.db.WithContext(ctx).Where("published_at IS NULL").Order("created_at ASC, id ASC").Limit(outboxBatchSize).Find(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			timer := time.NewTimer(100 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil
-			case <-timer.C:
-			}
-			continue
-		}
-		batchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		// amqp091-go ignores the context in PublishWithContext. Interrupt a
-		// blocked socket write as well as waiting for publisher confirmations.
-		stop := context.AfterFunc(batchCtx, func() { _ = conn.CloseDeadline(time.Now()) })
-		err := a.publishOutboxBatch(batchCtx, ch, confirm, returned, rows)
-		stop()
-		cancel()
-		if err != nil {
-			return err
-		}
-	}
-}
-
-func (a *App) publishOutboxBatch(ctx context.Context, ch *amqp.Channel, confirm <-chan amqp.Confirmation, returned <-chan amqp.Return, rows []Outbox) error {
-	first := ch.GetNextPublishSeqNo()
-	ids := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := ch.PublishWithContext(ctx, "owlet.events", "events", true, false, amqp.Publishing{DeliveryMode: amqp.Persistent, ContentType: "application/json", MessageId: row.ID, Body: row.Payload}); err != nil {
-			return err
-		}
-		ids = append(ids, row.ID)
-	}
-	for i := range rows {
-		select {
-		case <-returned:
-			return errors.New("outbox message unroutable")
-		case ack, ok := <-confirm:
-			if !ok || !ack.Ack || ack.DeliveryTag != first+uint64(i) {
-				return errors.New("outbox confirmation failed")
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	// Mandatory returns precede their publish confirmations.
-	select {
-	case <-returned:
-		return errors.New("outbox message unroutable")
-	default:
-	}
-	return a.db.WithContext(ctx).Model(&Outbox{}).Where("id IN ? AND published_at IS NULL", ids).Update("published_at", time.Now()).Error
-}
 
 func (a *App) consumeEvents(ctx context.Context, conn *amqp.Connection) error {
 	ch, err := conn.Channel()
@@ -229,10 +137,10 @@ func (a *App) consumeEvents(ctx context.Context, conn *amqp.Connection) error {
 	if err := ch.Qos(4, 0, false); err != nil {
 		return err
 	}
-	if err := ch.Confirm(false); err != nil {
+	retry, err := mq.NewPublisher(conn)
+	if err != nil {
 		return err
 	}
-	confirm := ch.NotifyPublish(make(chan amqp.Confirmation, 1))
 	deliveries, err := ch.Consume("owlet.events", "", false, false, false, false, nil)
 	if err != nil {
 		return err
@@ -245,87 +153,11 @@ func (a *App) consumeEvents(ctx context.Context, conn *amqp.Connection) error {
 			if !open {
 				return errors.New("broker delivery channel closed")
 			}
-			var e event
-			if json.Unmarshal(d.Body, &e) != nil || e.ID == "" {
-				_ = d.Reject(false)
-				continue
-			}
-			if err := a.processEvent(ctx, e); err == nil {
-				_ = d.Ack(false)
-				continue
-			} else {
-				log.Printf("event %s failed: %v", e.ID, err)
-			}
-			attempt := 0
-			if raw, ok := d.Headers["attempt"]; ok {
-				switch n := raw.(type) {
-				case int32:
-					attempt = int(n)
-				case int64:
-					attempt = int(n)
-				}
-			}
-			if attempt >= 3 {
-				_ = d.Reject(false)
-				continue
-			}
-			err = ch.PublishWithContext(ctx, "", "owlet.retry", true, false, amqp.Publishing{DeliveryMode: amqp.Persistent, ContentType: "application/json", MessageId: e.ID, Body: d.Body, Headers: amqp.Table{"attempt": int32(attempt + 1)}})
-			if err == nil {
-				select {
-				case ack := <-confirm:
-					if !ack.Ack {
-						err = errors.New("broker rejected retry")
-					}
-				case <-ctx.Done():
-					return nil
-				case <-time.After(5 * time.Second):
-					err = errors.New("retry confirm timeout")
-				}
-			}
-			if err != nil {
-				_ = d.Nack(false, true)
-			} else {
-				_ = d.Ack(false)
+			if err := handleDelivery(ctx, d, a.processEvent, retry.Publish); err != nil {
+				// Terminate the session with this delivery unacked. The broker
+				// requeues it and a late confirmation cannot settle a new job.
+				return err
 			}
 		}
 	}
-}
-
-func (a *App) processEvent(ctx context.Context, e event) error {
-	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		err := tx.Create(&ProcessedEvent{ID: e.ID}).Error
-		if errors.Is(err, gorm.ErrDuplicatedKey) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	// GCFeed consumers handle duplicate published events idempotently. Relay on
-	// every delivery so a previous broker failure can retry after the marker.
-	if e.Kind == "video.published" {
-		var v Video
-		if err := a.db.WithContext(ctx).First(&v, eventUint(e, "videoId")).Error; err != nil {
-			// A moderator may take the video offline before this event drains.
-			// Restoring it queues a fresh event; obsolete publication is complete.
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-		if err := a.publishCoreVideo(v); err != nil {
-			return err
-		}
-	}
-	videoID := eventUint(e, "videoId")
-	if videoID > 0 {
-		a.invalidateVideo(videoID)
-	}
-
-	return nil
 }

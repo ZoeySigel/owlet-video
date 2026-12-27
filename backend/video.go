@@ -376,7 +376,7 @@ func (a *App) publishVideo(c *gin.Context) {
 		if err := tx.Model(&Upload{}).Where("id = ? AND published = ?", u.ID, false).Update("published", true).Error; err != nil {
 			return err
 		}
-		return enqueue(tx, "video.published", map[string]any{"videoId": v.ID, "userId": v.UserID})
+		return enqueueVideo(tx, v.ID, v.UserID)
 	})
 	if err != nil {
 		_ = os.Rename(dest, u.StoredPath)

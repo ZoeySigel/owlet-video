@@ -20,7 +20,6 @@ import (
 	video "github.com/ZoeySigel/owlet-video/backend/internal/application/video"
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
 	cache "github.com/ZoeySigel/owlet-video/backend/internal/infra/cache"
-	config "github.com/ZoeySigel/owlet-video/backend/internal/infra/config"
 	metrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	mq "github.com/ZoeySigel/owlet-video/backend/internal/infra/mq"
 	accountrepo "github.com/ZoeySigel/owlet-video/backend/internal/infra/persistence/account"
@@ -38,7 +37,6 @@ import (
 	messagehttp "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/message"
 	middleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
 	playbackhttp "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/playback"
-	router "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/router"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"gorm.io/gorm"
@@ -63,17 +61,12 @@ func (a *App) initCore() error {
 	fc := cache.NewFeedCache(a.redis)
 	fr := feedrepo.New(a.db)
 	c := &coreServices{cache: fc}
-	var err error
-	c.mq, err = mq.NewRabbitMQ(config.RabbitMQConfig{URL: a.cfg.RabbitURL, InteractionExchange: "owlet.core.interaction", ActionChangedQueue: "owlet.core.action_changed", VideoExchange: "owlet.core.video", VideoPublishedQueue: "owlet.core.published", VideoEmbeddingQueue: "owlet.core.embedding", ExposureExchange: "owlet.core.exposure", ViewEventRecordedQueue: "owlet.core.view_events"})
-	if err != nil {
-		return fmt.Errorf("initialize core message broker: %w", err)
-	}
 	c.message = message.New(messagerepo.New(a.db))
-	writer := router.NewMessageWriter(c.message)
-	c.interaction = interaction.New(interactionrepo.New(a.db), interaction.WithHotScoreRecorder(fc), interaction.WithStatCache(fc), interaction.WithAsyncActionPipeline(fc, c.mq), interaction.WithMessageWriter(writer))
-	c.relation = relation.New(relationrepo.New(a.db), relation.WithMessageWriter(writer), relation.WithFollowFeedBackfiller(router.NewFollowFeedBackfiller(fr, fc)))
+	writer := c.message
+	c.interaction = interaction.New(interactionrepo.New(a.db), interaction.WithHotScoreRecorder(fc), interaction.WithStatCache(fc), interaction.WithMessageWriter(writer))
+	c.relation = relation.New(relationrepo.New(a.db), relation.WithMessageWriter(writer), relation.WithFollowFeedBackfiller(followIndex{fr, fc}))
 	c.feed = feed.New(fr, feed.WithRecommender(recommendation.New(recommendationrepo.New(a.db))), feed.WithFeedCache(fc))
-	c.video = video.New(videorepo.New(a.db), video.WithPublishedEventPublisher(c.mq))
+	c.video = video.New(videorepo.New(a.db))
 	// Recommendation reads durable view events directly. The upstream optional
 	// event publisher has no profile consumer in this deployment; leave it off
 	// rather than accumulate an unconsumed queue indefinitely.
@@ -83,7 +76,42 @@ func (a *App) initCore() error {
 	return nil
 }
 
-func (a *App) coreWorker(ctx context.Context) error {
+// Embedding the two narrow providers avoids routing application calls through HTTP.
+type followIndex struct {
+	*feedrepo.Repository
+	*cache.FeedCache
+}
+
+func (a *App) coreWorker(parent context.Context) error {
+	broker, err := mq.NewRabbitMQ(mq.Config{URL: a.cfg.RabbitURL})
+	if err != nil {
+		return fmt.Errorf("initialize worker broker: %w", err)
+	}
+	defer broker.Close()
+	// The HTTP process only writes the outbox. Give the worker its own services
+	// so starting it alongside an HTTP test cannot mutate request dependencies.
+	services := *a.core
+	services.mq = broker
+	worker := &App{cfg: a.cfg, db: a.db, redis: a.redis, core: &services}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-broker.Done():
+			cancel(errors.New("worker broker disconnected"))
+		}
+	}()
+	if err := worker.consume(ctx); err != nil {
+		return err
+	}
+	if parent.Err() == nil {
+		return context.Cause(ctx)
+	}
+	return nil
+}
+
+func (a *App) consume(ctx context.Context) error {
 	if err := interaction.NewActionWorker(interactionrepo.New(a.db), a.core.mq).Start(ctx); err != nil {
 		return err
 	}
@@ -112,7 +140,7 @@ func (a *App) coreRoutes(r *gin.Engine) {
 	identity := func(c *gin.Context) {
 		if id := a.optionalUser(c); id > 0 {
 			c.Set(middleware.ContextUserIDKey, int64(id))
-			c.Set(middleware.ContextRoleKey, "user")
+			c.Set(middleware.ContextRoleKey, c.GetString("userRole"))
 		}
 		c.Next()
 	}
@@ -335,9 +363,9 @@ func (a *App) createCoreVideo(tx *gorm.DB, v *Video) error {
 	return tx.Create(&videorepo.VideoStatModel{VideoID: m.ID}).Error
 }
 
-func (a *App) publishCoreVideo(v Video) error {
+func (a *App) publishCoreVideo(ctx context.Context, v Video) error {
 	e := &video.PublishedEvent{EventID: fmt.Sprintf("owlet-video:%d", v.ID), VideoID: int64(v.ID), AuthorID: int64(v.UserID), Title: v.Title, Description: v.Description, MediaURL: mediaURL(v.FilePath), CoverURL: mediaURL(v.CoverPath), PublishedAt: v.PublishedAt, OccurredAt: time.Now()}
-	return a.core.mq.PublishVideoPublished(context.Background(), e)
+	return a.core.mq.PublishVideoPublished(ctx, e)
 }
 
 var mentionPattern = regexp.MustCompile(`@[a-zA-Z0-9_]{3,40}`)

@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,9 +39,19 @@ func main() {
 		}
 		return
 	}
+	mode := "api"
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
 	cfg := configFromEnv().defaults()
-	if len(cfg.JWTSecret) < 32 || cfg.MySQLDSN == "" || cfg.RabbitURL == "" {
-		log.Fatal("JWT_SECRET (32+ chars), MYSQL_DSN and RABBITMQ_URL are required")
+	if cfg.MySQLDSN == "" {
+		log.Fatal("MYSQL_DSN is required")
+	}
+	if mode == "api" && len(cfg.JWTSecret) < 32 {
+		log.Fatal("JWT_SECRET (32+ chars) is required")
+	}
+	if mode == "worker" && cfg.RabbitURL == "" {
+		log.Fatal("RABBITMQ_URL is required for worker")
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "tmp"), 0700); err != nil {
 		log.Fatal(err)
@@ -62,9 +71,10 @@ func main() {
 		_ = sqlDB.Close()
 		return
 	}
-	err = coreReady(db)
-	if err != nil {
-		log.Fatal(err)
+	if mode != "api" && mode != "worker" {
+		if err := coreReady(db); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if len(os.Args) > 1 && os.Args[1] == "grant-admin" {
 		if len(os.Args) != 3 {
@@ -90,29 +100,14 @@ func main() {
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword, DB: cfg.RedisDB, PoolSize: 8, DialTimeout: cfg.RedisTimeout, ReadTimeout: cfg.RedisTimeout, WriteTimeout: cfg.RedisTimeout, PoolTimeout: cfg.RedisTimeout, MaxRetries: -1, ContextTimeoutEnabled: true})
 	app := &App{cfg: cfg, db: db, redis: rdb}
-	if err := app.initCore(); err != nil {
-		log.Fatal(err)
-	}
-	defer app.core.mq.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	var coreDisconnected atomic.Bool
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-app.core.mq.Done():
-			log.Print("core broker disconnected; shutting down for supervisor restart")
-			coreDisconnected.Store(true)
-			stop()
-		}
-	}()
 	defer sqlDB.Close()
 	defer rdb.Close()
-	mode := "api"
-	if len(os.Args) > 1 {
-		mode = os.Args[1]
-	}
 	if mode == "api" || mode == "worker" {
+		if err := app.initCore(); err != nil {
+			log.Fatal(err)
+		}
 		if err := startProfiler(ctx, mode); err != nil {
 			log.Fatal(err)
 		}
@@ -120,14 +115,8 @@ func main() {
 	switch mode {
 	case "api":
 		server := &http.Server{Addr: cfg.Addr, Handler: app.router(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
-		go func() {
-			<-ctx.Done()
-			c, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			defer cancel()
-			_ = server.Shutdown(c)
-		}()
 		log.Printf("API listening on %s", cfg.Addr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serveHTTP(ctx, server); err != nil {
 			log.Fatal(err)
 		}
 	case "worker":
@@ -148,8 +137,27 @@ func main() {
 	default:
 		log.Fatal("mode must be api, worker, invite, or cleanup")
 	}
-	if coreDisconnected.Load() {
-		log.Fatal("core broker connection lost")
+}
+
+// Wait for in-flight handlers before main tears down Redis and MySQL. In
+// particular ListenAndServe returns as soon as Shutdown closes the listener.
+func serveHTTP(ctx context.Context, server *http.Server) error {
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+			return err
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 

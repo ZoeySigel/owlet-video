@@ -121,7 +121,7 @@ func TestAdminVideoModerationWithWarmCaches(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	pendingID := fmt.Sprintf("moderated-publish-%d", v.ID)
-	if err := a.processEvent(context.Background(), event{ID: pendingID, Kind: "video.published", Data: map[string]any{"videoId": float64(v.ID)}}); err != nil {
+	if err := a.processEvent(context.Background(), event{ID: pendingID, Kind: "video.published", Data: eventData{VideoID: v.ID}}); err != nil {
 		t.Fatal("offline publication would be retried/dead-lettered", err)
 	}
 	t.Cleanup(func() { a.db.Delete(&ProcessedEvent{}, "id=?", pendingID) })

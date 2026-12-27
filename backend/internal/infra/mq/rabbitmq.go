@@ -1,145 +1,114 @@
 package inframq
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	applicationexposure "github.com/ZoeySigel/owlet-video/backend/internal/application/exposure"
-	applicationinteraction "github.com/ZoeySigel/owlet-video/backend/internal/application/interaction"
-	applicationvideo "github.com/ZoeySigel/owlet-video/backend/internal/application/video"
-	infraconfig "github.com/ZoeySigel/owlet-video/backend/internal/infra/config"
-	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	"strings"
 	"time"
 
+	applicationvideo "github.com/ZoeySigel/owlet-video/backend/internal/application/video"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-const defaultInteractionExchange = "gcfeed.interaction"
-const defaultActionChangedQueue = "gcfeed.interaction.action_changed"
-const defaultActionChangedRouting = "interaction.action_changed"
-const defaultVideoExchange = "gcfeed.video"
-const defaultVideoPublishedQueue = "gcfeed.video.published"
-const defaultVideoEmbeddingQueue = "gcfeed.video.embedding"
-const defaultVideoPublishedRouting = "video.published"
-const defaultExposureExchange = "gcfeed.exposure"
-const defaultViewEventRecordedQueue = "gcfeed.exposure.view_event_recorded"
-const defaultViewEventRecordedRouting = "exposure.view_event_recorded"
-
-var ErrEmptyRabbitMQURL = errors.New("rabbitmq url is empty")
-
-type RabbitMQ struct {
-	conn            *amqp.Connection
-	publishChannel  *amqp.Channel
-	consumerChannel *amqp.Channel
-	config          infraconfig.RabbitMQConfig
+type Config struct {
+	URL                   string
+	InteractionExchange   string
+	ActionChangedQueue    string
+	ActionChangedRouting  string
+	VideoExchange         string
+	VideoPublishedQueue   string
+	VideoEmbeddingQueue   string
+	VideoPublishedRouting string
 }
 
-// Done notifies the process supervisor when the broker connection is lost.
-// Services must restart instead of silently retaining stopped consumers.
+func (c Config) defaults() Config {
+	c.URL = strings.TrimSpace(c.URL)
+	c.InteractionExchange = cmp.Or(strings.TrimSpace(c.InteractionExchange), "owlet.core.interaction")
+	c.ActionChangedQueue = cmp.Or(strings.TrimSpace(c.ActionChangedQueue), "owlet.core.action_changed")
+	c.ActionChangedRouting = cmp.Or(strings.TrimSpace(c.ActionChangedRouting), "interaction.action_changed")
+	c.VideoExchange = cmp.Or(strings.TrimSpace(c.VideoExchange), "owlet.core.video")
+	c.VideoPublishedQueue = cmp.Or(strings.TrimSpace(c.VideoPublishedQueue), "owlet.core.published")
+	c.VideoEmbeddingQueue = cmp.Or(strings.TrimSpace(c.VideoEmbeddingQueue), "owlet.core.embedding")
+	c.VideoPublishedRouting = cmp.Or(strings.TrimSpace(c.VideoPublishedRouting), "video.published")
+	return c
+}
+
+type RabbitMQ struct {
+	conn       *amqp.Connection
+	consumer   *amqp.Channel
+	publishers chan *Publisher
+	config     Config
+}
+
 func (r *RabbitMQ) Done() <-chan *amqp.Error {
 	return r.conn.NotifyClose(make(chan *amqp.Error, 1))
 }
 
-func NewRabbitMQ(cfg infraconfig.RabbitMQConfig) (*RabbitMQ, error) {
-	cfg = normalizeRabbitMQConfig(cfg)
-	if strings.TrimSpace(cfg.URL) == "" {
-		return nil, ErrEmptyRabbitMQURL
+func NewRabbitMQ(cfg Config) (*RabbitMQ, error) {
+	cfg = cfg.defaults()
+	if cfg.URL == "" {
+		return nil, errors.New("rabbitmq url is empty")
 	}
-
 	conn, err := amqp.Dial(cfg.URL)
 	if err != nil {
 		return nil, err
 	}
-	channel, err := conn.Channel()
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	consumerChannel, err := conn.Channel()
-	if err != nil {
-		_ = channel.Close()
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := channel.Confirm(false); err != nil {
-		_ = consumerChannel.Close()
-		_ = channel.Close()
-		_ = conn.Close()
-		return nil, err
-	}
-
-	client := &RabbitMQ{
-		conn:            conn,
-		publishChannel:  channel,
-		consumerChannel: consumerChannel,
-		config:          cfg,
-	}
-	if err := client.ensureTopology(); err != nil {
+	client := &RabbitMQ{conn: conn, config: cfg, publishers: make(chan *Publisher, 4)}
+	if err := client.setup(); err != nil {
 		_ = client.Close()
 		return nil, err
 	}
 	return client, nil
 }
 
+func (r *RabbitMQ) setup() error {
+	ch, err := r.conn.Channel()
+	if err != nil {
+		return err
+	}
+	r.consumer = ch
+	cfg := r.config
+	for _, exchange := range []string{cfg.InteractionExchange, cfg.VideoExchange} {
+		if err := ch.ExchangeDeclare(exchange, "topic", true, false, false, false, nil); err != nil {
+			return err
+		}
+	}
+	for _, binding := range []struct{ queue, key, exchange string }{
+		{cfg.ActionChangedQueue, cfg.ActionChangedRouting, cfg.InteractionExchange},
+		{cfg.VideoPublishedQueue, cfg.VideoPublishedRouting, cfg.VideoExchange},
+		{cfg.VideoEmbeddingQueue, cfg.VideoPublishedRouting, cfg.VideoExchange},
+	} {
+		// A new DLX argument would conflict with existing queue declarations.
+		// Park failures through the default exchange with publisher confirms.
+		for _, queue := range []string{binding.queue, binding.queue + ".dead"} {
+			if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+				return err
+			}
+		}
+		if err := ch.QueueBind(binding.queue, binding.key, binding.exchange, false, nil); err != nil {
+			return err
+		}
+	}
+	if err := ch.Qos(4, 0, false); err != nil {
+		return err
+	}
+	for range cap(r.publishers) {
+		p, err := NewPublisher(r.conn)
+		if err != nil {
+			return err
+		}
+		r.publishers <- p
+	}
+	return nil
+}
+
 func (r *RabbitMQ) Close() error {
-	if r == nil {
+	if r == nil || r.conn == nil {
 		return nil
 	}
-	if r.publishChannel != nil {
-		_ = r.publishChannel.Close()
-	}
-	if r.consumerChannel != nil {
-		_ = r.consumerChannel.Close()
-	}
-	if r.conn != nil {
-		return r.conn.Close()
-	}
-	return nil
-}
-
-func (r *RabbitMQ) publish(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	confirmation, err := r.publishChannel.PublishWithDeferredConfirmWithContext(ctx, exchange, key, mandatory, immediate, msg)
-	if err != nil {
-		return err
-	}
-	if confirmation == nil {
-		return errors.New("publisher confirms unavailable")
-	}
-	ack, err := confirmation.WaitContext(ctx)
-	if err != nil {
-		return err
-	}
-	if !ack {
-		return errors.New("broker rejected publication")
-	}
-	return nil
-}
-
-func (r *RabbitMQ) PublishActionChanged(ctx context.Context, event *applicationinteraction.ActionChangedEvent) error {
-	if event == nil {
-		return nil
-	}
-	content, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
-	return r.publish(
-		ctx,
-		r.config.InteractionExchange,
-		r.config.ActionChangedRouting,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			MessageId:    event.EventID,
-			Timestamp:    time.Now(),
-			Body:         content,
-		},
-	)
+	return r.conn.CloseDeadline(time.Now().Add(3 * time.Second))
 }
 
 func (r *RabbitMQ) PublishVideoPublished(ctx context.Context, event *applicationvideo.PublishedEvent) error {
@@ -150,310 +119,19 @@ func (r *RabbitMQ) PublishVideoPublished(ctx context.Context, event *application
 	if err != nil {
 		return err
 	}
-	return r.publish(
-		ctx,
-		r.config.VideoExchange,
-		r.config.VideoPublishedRouting,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			MessageId:    event.EventID,
-			Timestamp:    time.Now(),
-			Body:         content,
-		},
-	)
+	return r.publish(ctx, r.config.VideoExchange, r.config.VideoPublishedRouting, amqp.Publishing{
+		ContentType: "application/json", DeliveryMode: amqp.Persistent,
+		MessageId: event.EventID, Timestamp: time.Now(), Body: content,
+	})
 }
 
-func (r *RabbitMQ) PublishViewEventRecorded(ctx context.Context, event *applicationexposure.ViewEventRecordedEvent) error {
-	if event == nil {
-		return nil
+// Keep concurrent publishes isolated even for duplicate message IDs.
+func (r *RabbitMQ) publish(ctx context.Context, exchange, key string, msg amqp.Publishing) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case p := <-r.publishers:
+		defer func() { r.publishers <- p }()
+		return p.Publish(ctx, exchange, key, msg)
 	}
-	content, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
-	return r.publish(
-		ctx,
-		r.config.ExposureExchange,
-		r.config.ViewEventRecordedRouting,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			MessageId:    event.EventID,
-			Timestamp:    time.Now(),
-			Body:         content,
-		},
-	)
-}
-
-func (r *RabbitMQ) ConsumeActionChanged(ctx context.Context, handler func(context.Context, *applicationinteraction.ActionChangedEvent) error) error {
-	deliveries, err := r.consumerChannel.ConsumeWithContext(
-		ctx,
-		r.config.ActionChangedQueue,
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		for delivery := range deliveries {
-			start := time.Now()
-			var event applicationinteraction.ActionChangedEvent
-			if err := json.Unmarshal(delivery.Body, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_action_changed_decode", time.Since(start), err)
-				_ = delivery.Nack(false, false)
-				continue
-			}
-			if err := handler(ctx, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_action_changed_consume", time.Since(start), err)
-				_ = delivery.Nack(false, true)
-				continue
-			}
-			inframetrics.ObserveWorkerJob("mq_action_changed_consume", time.Since(start), nil)
-			_ = delivery.Ack(false)
-		}
-	}()
-	return nil
-}
-
-func (r *RabbitMQ) ConsumeVideoPublished(ctx context.Context, handler func(context.Context, *applicationvideo.PublishedEvent) error) error {
-	return r.consumeVideoPublishedQueue(ctx, r.config.VideoPublishedQueue, handler)
-}
-
-func (r *RabbitMQ) ConsumeVideoPublishedForEmbedding(ctx context.Context, handler func(context.Context, *applicationvideo.PublishedEvent) error) error {
-	return r.consumeVideoPublishedQueue(ctx, r.config.VideoEmbeddingQueue, handler)
-}
-
-func (r *RabbitMQ) consumeVideoPublishedQueue(ctx context.Context, queue string, handler func(context.Context, *applicationvideo.PublishedEvent) error) error {
-	deliveries, err := r.consumerChannel.ConsumeWithContext(
-		ctx,
-		queue,
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		for delivery := range deliveries {
-			start := time.Now()
-			var event applicationvideo.PublishedEvent
-			if err := json.Unmarshal(delivery.Body, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_video_published_decode", time.Since(start), err)
-				_ = delivery.Nack(false, false)
-				continue
-			}
-			if err := handler(ctx, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_video_published_consume", time.Since(start), err)
-				_ = delivery.Nack(false, true)
-				continue
-			}
-			inframetrics.ObserveWorkerJob("mq_video_published_consume", time.Since(start), nil)
-			_ = delivery.Ack(false)
-		}
-	}()
-	return nil
-}
-
-func (r *RabbitMQ) ConsumeViewEventRecorded(ctx context.Context, handler func(context.Context, *applicationexposure.ViewEventRecordedEvent) error) error {
-	deliveries, err := r.consumerChannel.ConsumeWithContext(
-		ctx,
-		r.config.ViewEventRecordedQueue,
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		for delivery := range deliveries {
-			start := time.Now()
-			var event applicationexposure.ViewEventRecordedEvent
-			if err := json.Unmarshal(delivery.Body, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_view_event_decode", time.Since(start), err)
-				_ = delivery.Nack(false, false)
-				continue
-			}
-			if err := handler(ctx, &event); err != nil {
-				inframetrics.ObserveWorkerJob("mq_view_event_consume", time.Since(start), err)
-				_ = delivery.Nack(false, true)
-				continue
-			}
-			inframetrics.ObserveWorkerJob("mq_view_event_consume", time.Since(start), nil)
-			_ = delivery.Ack(false)
-		}
-	}()
-	return nil
-}
-
-func (r *RabbitMQ) ensureTopology() error {
-	if err := r.publishChannel.ExchangeDeclare(
-		r.config.InteractionExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if _, err := r.publishChannel.QueueDeclare(
-		r.config.ActionChangedQueue,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.QueueBind(
-		r.config.ActionChangedQueue,
-		r.config.ActionChangedRouting,
-		r.config.InteractionExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.ExchangeDeclare(
-		r.config.VideoExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if _, err := r.publishChannel.QueueDeclare(
-		r.config.VideoPublishedQueue,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.QueueBind(
-		r.config.VideoPublishedQueue,
-		r.config.VideoPublishedRouting,
-		r.config.VideoExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if _, err := r.publishChannel.QueueDeclare(
-		r.config.VideoEmbeddingQueue,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.QueueBind(
-		r.config.VideoEmbeddingQueue,
-		r.config.VideoPublishedRouting,
-		r.config.VideoExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if err := r.publishChannel.ExchangeDeclare(
-		r.config.ExposureExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	if _, err := r.publishChannel.QueueDeclare(
-		r.config.ViewEventRecordedQueue,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	return r.publishChannel.QueueBind(
-		r.config.ViewEventRecordedQueue,
-		r.config.ViewEventRecordedRouting,
-		r.config.ExposureExchange,
-		false,
-		nil,
-	)
-}
-
-func normalizeRabbitMQConfig(cfg infraconfig.RabbitMQConfig) infraconfig.RabbitMQConfig {
-	cfg.URL = strings.TrimSpace(cfg.URL)
-	cfg.InteractionExchange = strings.TrimSpace(cfg.InteractionExchange)
-	cfg.ActionChangedQueue = strings.TrimSpace(cfg.ActionChangedQueue)
-	cfg.ActionChangedRouting = strings.TrimSpace(cfg.ActionChangedRouting)
-	if cfg.InteractionExchange == "" {
-		cfg.InteractionExchange = defaultInteractionExchange
-	}
-	if cfg.ActionChangedQueue == "" {
-		cfg.ActionChangedQueue = defaultActionChangedQueue
-	}
-	if cfg.ActionChangedRouting == "" {
-		cfg.ActionChangedRouting = defaultActionChangedRouting
-	}
-	if cfg.VideoExchange == "" {
-		cfg.VideoExchange = defaultVideoExchange
-	}
-	if cfg.VideoPublishedQueue == "" {
-		cfg.VideoPublishedQueue = defaultVideoPublishedQueue
-	}
-	cfg.VideoEmbeddingQueue = strings.TrimSpace(cfg.VideoEmbeddingQueue)
-	if cfg.VideoEmbeddingQueue == "" {
-		cfg.VideoEmbeddingQueue = defaultVideoEmbeddingQueue
-	}
-	if cfg.VideoPublishedRouting == "" {
-		cfg.VideoPublishedRouting = defaultVideoPublishedRouting
-	}
-	cfg.ExposureExchange = strings.TrimSpace(cfg.ExposureExchange)
-	cfg.ViewEventRecordedQueue = strings.TrimSpace(cfg.ViewEventRecordedQueue)
-	cfg.ViewEventRecordedRouting = strings.TrimSpace(cfg.ViewEventRecordedRouting)
-	if cfg.ExposureExchange == "" {
-		cfg.ExposureExchange = defaultExposureExchange
-	}
-	if cfg.ViewEventRecordedQueue == "" {
-		cfg.ViewEventRecordedQueue = defaultViewEventRecordedQueue
-	}
-	if cfg.ViewEventRecordedRouting == "" {
-		cfg.ViewEventRecordedRouting = defaultViewEventRecordedRouting
-	}
-	return cfg
 }
