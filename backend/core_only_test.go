@@ -34,32 +34,7 @@ func TestRemovedLikesFeedIsRejected(t *testing.T) {
 }
 
 func TestCoreInitializationIsolation(t *testing.T) {
-	dsn := os.Getenv("CORE_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("CORE_TEST_MYSQL_DSN not configured")
-	}
-	root, err := openDatabase(dsn, &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootSQL, _ := root.DB()
-	t.Cleanup(func() { rootSQL.Close() })
-	name := "owlet_init_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if err := root.Exec("CREATE DATABASE `" + name + "`").Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { root.Exec("DROP DATABASE `" + name + "`") })
-	cfg, err := driver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.DBName, cfg.ParseTime = name, true
-	db, err := openDatabase(cfg.FormatDSN(), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB, _ := db.DB()
-	t.Cleanup(func() { sqlDB.Close() })
+	db := isolatedCoreDB(t)
 	// A populated old database must be refused, even if empty of business rows.
 	if err := db.AutoMigrate(&User{}); err != nil {
 		t.Fatal(err)
@@ -87,4 +62,36 @@ func TestCoreInitializationIsolation(t *testing.T) {
 	if err := db.Model(&Invite{}).Where("id = ?", invite.ID).Count(&count).Error; err != nil || count != 1 {
 		t.Fatal("initialization did not preserve existing data", err)
 	}
+}
+
+// isolatedCoreDB creates an empty test-owned schema, never using the app MYSQL_DSN.
+func isolatedCoreDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := os.Getenv("CORE_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("CORE_TEST_MYSQL_DSN not configured")
+	}
+	root, err := openDatabase(dsn, &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootSQL, _ := root.DB()
+	t.Cleanup(func() { rootSQL.Close() })
+	name := "owlet_init_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := root.Exec("CREATE DATABASE `" + name + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Exec("DROP DATABASE `" + name + "`") })
+	cfg, err := driver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DBName, cfg.ParseTime = name, true
+	db, err := openDatabase(cfg.FormatDSN(), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { sqlDB.Close() })
+	return db
 }
