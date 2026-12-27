@@ -130,7 +130,7 @@ func fixtureVideos(t *testing.T, a *App, n int) []Video {
 		videos[i] = Video{UserID: u.ID, Title: fmt.Sprintf("fixture-%d", i), FilePath: "test.mp4", PublishedAt: time.Now().Add(-time.Hour), LikesCount: 1000000}
 	}
 	for i := range videos {
-		if err := a.createCoreVideo(a.db, &videos[i]); err != nil {
+		if err := a.createCoreVideo(a.db, &videos[i], nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.db.Table("video_stat").Where("video_id = ?", videos[i].ID).Update("like_count", videos[i].LikesCount).Error; err != nil {

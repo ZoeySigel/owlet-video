@@ -132,9 +132,14 @@ func (a *App) createCoreUser(tx *gorm.DB, u *User) error {
 	return nil
 }
 
-func (a *App) createCoreVideo(tx *gorm.DB, v *Video) error {
-	m := videorepo.VideoModel{AuthorID: int64(v.UserID), Title: v.Title, Description: v.Description, MediaURL: mediaURL(v.FilePath), CoverURL: mediaURL(v.CoverPath), Status: 2, PublishedAt: &v.PublishedAt, FilePath: v.FilePath, CoverPath: v.CoverPath, Size: v.Size}
-	if err := tx.Create(&m).Error; err != nil {
+func (a *App) createCoreVideo(tx *gorm.DB, v *Video, key *string) error {
+	m := videorepo.VideoModel{
+		AuthorID: int64(v.UserID), Title: v.Title, Description: v.Description,
+		MediaURL: mediaURL(v.FilePath), CoverURL: mediaURL(v.CoverPath),
+		FilePath: v.FilePath, CoverPath: v.CoverPath, Size: v.Size,
+		Status: 2, PublishedAt: &v.PublishedAt, IdempotencyKey: key,
+	}
+	if err := videorepo.InsertVideo(tx, &m); err != nil {
 		return err
 	}
 	v.ID = uint(m.ID)

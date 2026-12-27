@@ -1,11 +1,11 @@
 package infravideo
 
 import (
-	domainvideo "github.com/ZoeySigel/owlet-video/backend/internal/domain/video"
 	"context"
 	"errors"
 	"time"
 
+	domainvideo "github.com/ZoeySigel/owlet-video/backend/internal/domain/video"
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
@@ -48,6 +48,16 @@ func EnsureStats(db *gorm.DB) error {
 	`).Error
 }
 
+// InsertVideo lets upload publication share the same unique-key handling
+// while keeping the video, stats, upload marker and outbox in one transaction.
+func InsertVideo(tx *gorm.DB, model *VideoModel) error {
+	err := tx.Create(model).Error
+	if model.IdempotencyKey != nil && isDuplicateKeyError(err) {
+		return domainvideo.ErrDuplicateIdempotencyKey
+	}
+	return err
+}
+
 // Save 在同一事务内写入视频记录和初始统计记录。
 func (r *Repository) Save(ctx context.Context, video *domainvideo.Video) error {
 	var model VideoModel
@@ -63,10 +73,7 @@ func (r *Repository) Save(ctx context.Context, video *domainvideo.Video) error {
 			IdempotencyKey: idempotencyKeyPtr(video.IdempotencyKey),
 		}
 
-		if err := tx.Create(&model).Error; err != nil {
-			if isDuplicateKeyError(err) {
-				return domainvideo.ErrDuplicateIdempotencyKey
-			}
+		if err := InsertVideo(tx, &model); err != nil {
 			return err
 		}
 
