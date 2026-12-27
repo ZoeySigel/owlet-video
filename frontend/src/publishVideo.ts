@@ -132,6 +132,13 @@ export async function publishVideo(
       });
     } catch (error) {
       signal.throwIfAborted();
+      // A failed COMMIT acknowledgement doesn't tell us whether MySQL committed.
+      // A transient outage while confirming an earlier attempt can't tell us either.
+      // Keep the original request for manual confirmation without looping on 5xx.
+      if (error instanceof Error) {
+        if (error.message === "publish_failed" || error.message === "HTTP 500") break;
+        if ((attempt || resume) && ["auth_unavailable", "service_busy", "HTTP 503"].includes(error.message)) break;
+      }
       if (!uncertainResult(error)) throw error;
     }
   }

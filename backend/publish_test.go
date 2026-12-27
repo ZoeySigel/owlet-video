@@ -71,6 +71,9 @@ func TestPublishIdempotency(t *testing.T) {
 		}
 	}
 
+	check(postPublication(router, token, body, key, key), 400, "invalid_idempotency_key")
+	check(postPublication(router, token, body, strings.Repeat("x", 129)), 400, "invalid_idempotency_key")
+
 	// One writer commits. All waiters must succeed even if cleanup already ran.
 	created := 0
 	var id uint
@@ -118,6 +121,10 @@ func TestPublishIdempotency(t *testing.T) {
 		}
 	}
 
+	if err := db.Table("video").Where("id=?", id).Update("title", "moderated").Error; err != nil {
+		t.Fatal(err)
+	}
+	check(postPublication(router, token, body, key), 409, "idempotency_conflict")
 	for _, status := range []int{3, 4} {
 		if err := db.Table("video").Where("id=?", id).Update("status", status).Error; err != nil {
 			t.Fatal(err)
@@ -182,6 +189,8 @@ func TestPublishKeyRace(t *testing.T) {
 	if _, err := os.Stat(loser.StoredPath); err != nil {
 		t.Fatal("loser lost its staged file", err)
 	}
+	// Exercise the production GORM translation as well as the raw MySQL error above.
+	db.Config.TranslateError = true
 	if w := send(loser, "race"); w.Code != 409 {
 		t.Fatalf("reused key: %d %s", w.Code, w.Body)
 	}

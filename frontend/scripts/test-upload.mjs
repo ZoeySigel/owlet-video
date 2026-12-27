@@ -276,3 +276,24 @@ test("switching accounts after a timeout cannot replay the prior draft", async (
   assert.equal(requests.length, 4);
   assert.equal(retry.pending, undefined);
 });
+
+test("ambiguous commit or unavailable confirmation preserves the request for a manual retry", async () => {
+  for (const code of ["publish_failed", "auth_unavailable"]) {
+    const retry = {}, input = draft(), attempts = [];
+    const send = () => publishVideo(input, new AbortController().signal, () => {}, retry);
+    const requests = serveUpload(assembled, init => {
+      attempts.push(init.body);
+      if (code === "auth_unavailable" && attempts.length === 1) throw new TypeError("connection lost");
+      return { ok: false, status: code === "publish_failed" ? 500 : 503, json: async () => ({ error: code }) };
+    });
+    await assert.rejects(send(), /publish_unconfirmed/);
+    assert.equal(attempts.length, code === "publish_failed" ? 1 : 2);
+    assert.equal(requests.filter(([, path]) => path === "/uploads").length, 1);
+    const confirmation = serveUpload(assembled, init => {
+      assert.equal(init.body, attempts[0]);
+      return result({ id: 7 });
+    });
+    assert.equal((await send()).id, 7);
+    assert.deepEqual(confirmation, [["POST", "/videos"]]);
+  }
+});
