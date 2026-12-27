@@ -1,0 +1,9 @@
+# npm ci runs in the build image. Never overwrite its platform-specific files.
+node_modules/
+.next/
+out/
+tsconfig.tsbuildinfo
+npm-debug.log*
+.env
+.env.local
+.env.*.local

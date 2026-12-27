@@ -121,14 +121,19 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 async function request<T>(path: string, init: RequestInit): Promise<T> {
   const sent = sessionSnapshot();
+  const anonymous = publicRead(path, init.method);
   const headers = new Headers(init.headers);
   if (init.body && !(init.body instanceof FormData) && !(init.body instanceof Blob)) headers.set('Content-Type', 'application/json');
   // Cookies are shared across tabs. Pin private operations and their retries
   // to the account visible when the request was created.
-  if (sent.viewer && !publicRead(path, init.method)) headers.set('X-Owlet-Viewer', String(sent.viewer));
-  const send = () => fetch(prefix + path, { ...init, headers, credentials: 'same-origin' });
+  if (sent.viewer && !anonymous) headers.set('X-Owlet-Viewer', String(sent.viewer));
+  // The public cache is shared across viewers. An expired or revoked cookie
+  // must not turn an anonymous timeline/tag request into a failed login.
+  const send = () => fetch(prefix + path, {
+    ...init, headers, credentials: anonymous ? 'omit' : 'same-origin',
+  });
   let response = await send();
-  if (response.status === 401 && (path === '/auth/me' || !path.startsWith('/auth/'))) {
+  if (!anonymous && response.status === 401 && (path === '/auth/me' || !path.startsWith('/auth/'))) {
     init.signal?.throwIfAborted();
     if (await refreshSession(sent)) {
       init.signal?.throwIfAborted();
@@ -142,7 +147,7 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
     throw new Error(code);
   }
   const value = response.status === 204 ? undefined : await response.json();
-  if (sent.accountVersion !== accountVersion && !publicRead(path, init.method)) throw new Error('invalid_session');
+  if (sent.accountVersion !== accountVersion && !anonymous) throw new Error('invalid_session');
   return value as T;
 }
 

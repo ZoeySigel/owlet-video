@@ -211,3 +211,31 @@ test("a late successful private read from the previous viewer cannot update stat
   release(response([{ id: 11 }]));
   await assert.rejects(old, /invalid_session/);
 });
+
+test("public GETs omit revoked cookies and never initiate a refresh", async () => {
+  bindViewer(9);
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, init.credentials, init.headers?.get("X-Owlet-Viewer")]);
+    return expired;
+  };
+  const paths = [
+    "/videos?sort=latest", "/videos?sort=hot&cursor=page2", "/tags/topic/videos",
+    "/videos/1", "/videos/1/comments", "/users/2", "/users/2/videos", "/capabilities",
+  ];
+  for (const path of paths) await assert.rejects(readResource(path), /invalid_session/);
+  assert.deepEqual(requests, paths.map(path => ["/api/v1" + path, "omit", null]));
+});
+
+test("personalized feeds and mutations on public resources still send credentials", async () => {
+  bindViewer(9);
+  const requests = [];
+  globalThis.fetch = async (_, init) => {
+    requests.push([init.credentials, init.headers.get("X-Owlet-Viewer")]);
+    return response({});
+  };
+  await readResource("/videos?sort=following");
+  await readResource("/videos?sort=recommend");
+  await api("/videos/1/comments", { method: "POST", body: "{}" });
+  assert.deepEqual(requests, Array(3).fill(["same-origin", "9"]));
+});
