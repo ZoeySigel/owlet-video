@@ -16,13 +16,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 type App struct {
+	stopping    <-chan struct{}
 	cfg         Config
 	db          *gorm.DB
 	redis       *redis.Client
@@ -102,6 +102,7 @@ func main() {
 	app := &App{cfg: cfg, db: db, redis: rdb}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	app.stopping = ctx.Done()
 	defer sqlDB.Close()
 	defer rdb.Close()
 	if mode == "api" || mode == "worker" {
@@ -162,58 +163,3 @@ func serveHTTP(ctx context.Context, server *http.Server) error {
 }
 
 func shaHex(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
-func errorJSON(c *gin.Context, status int, code string) {
-	c.AbortWithStatusJSON(status, gin.H{"error": code})
-}
-func currentID(c *gin.Context) uint { return c.MustGet("userID").(uint) }
-
-func (a *App) router() *gin.Engine {
-	r := gin.New()
-	r.Use(gin.Recovery(), gin.Logger(), a.sameOrigin())
-	a.coreRoutes(r)
-	a.adminRoutes(r)
-	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
-	r.GET("/livez", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
-	r.GET("/healthz", a.health)
-	v := r.Group("/api/v1")
-	v.POST("/auth/register", a.rateLimit("register", 20, time.Hour), a.register)
-	v.POST("/auth/login", a.rateLimit("login", 60, time.Hour), a.login)
-	v.POST("/auth/refresh", a.refresh)
-	v.POST("/auth/logout", a.logout)
-	v.GET("/auth/me", a.auth(), a.me)
-	v.GET("/users/:id", a.userProfile)
-	v.GET("/users/:id/videos", a.userVideos)
-	v.GET("/videos", a.softAuth(), a.feed)
-	v.GET("/videos/:id", a.videoDetail)
-	v.GET("/videos/:id/comments", a.comments)
-	v.GET("/tags/:tag/videos", a.softAuth(), a.tagFeed)
-	v.GET("/users/:id/followers", a.followers)
-	v.GET("/users/:id/following", a.following)
-	auth := v.Group("")
-	auth.Use(a.auth())
-	auth.PATCH("/me", a.updateMe)
-	auth.PATCH("/auth/password", a.changePassword)
-	auth.POST("/me/avatar", a.uploadAvatar)
-	auth.POST("/covers", a.uploadCover)
-	auth.POST("/uploads", a.initUpload)
-	auth.GET("/uploads/:id", a.uploadStatus)
-	auth.PUT("/uploads/:id/chunks/:index", a.uploadChunk)
-	auth.POST("/uploads/:id/complete", a.completeUpload)
-	auth.POST("/videos", a.publishVideo)
-	auth.PUT("/videos/:id/like", a.rateLimit("like", 30, time.Minute), a.likeVideo)
-	auth.GET("/videos/:id/like", a.isLiked)
-	auth.DELETE("/videos/:id/like", a.rateLimit("like", 30, time.Minute), a.unlikeVideo)
-	auth.GET("/me/likes", a.myLikes)
-	auth.POST("/videos/:id/comments", a.rateLimit("comment", 10, time.Minute), a.createComment)
-	auth.DELETE("/comments/:id", a.rateLimit("comment", 10, time.Minute), a.deleteComment)
-	auth.PUT("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.follow)
-	auth.DELETE("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.unfollow)
-	auth.GET("/messages", a.conversations)
-	auth.GET("/messages/:peer", a.thread)
-	auth.POST("/messages/:peer", a.sendMessage)
-	auth.GET("/notifications", a.notifications)
-	auth.GET("/notifications/unread", a.unreadCount)
-	auth.PATCH("/notifications/read", a.markNotificationsRead)
-	auth.GET("/notifications/stream", a.notificationStream)
-	return r
-}

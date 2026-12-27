@@ -2,12 +2,13 @@ package main
 
 import (
 	"fmt"
-	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestRefreshRotationAndViewerPrecondition(t *testing.T) {
@@ -24,6 +25,9 @@ func TestRefreshRotationAndViewerPrecondition(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 		return w
+	}
+	if w := request("POST", "/api/v1/auth/logout", fmt.Sprint(uid+1)); w.Code != 409 || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("wrong viewer logout: %d %s", w.Code, w.Body)
 	}
 	if w := request("PATCH", "/api/v1/me", fmt.Sprint(uid+1)); w.Code != 409 || !strings.Contains(w.Body.String(), "viewer_changed") {
 		t.Fatalf("stale page wrote profile: %d %s", w.Code, w.Body.String())

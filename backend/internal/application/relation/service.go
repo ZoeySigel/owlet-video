@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
+
 	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
 	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
-	"strings"
-	"time"
 )
 
 const defaultListLimit = 20
@@ -32,7 +33,7 @@ type Service struct {
 type FollowFeedBackfiller interface {
 	CountFollowers(ctx context.Context, authorID int64) (int, error)
 	ListAuthorRecentVideos(ctx context.Context, authorID int64, limit int) ([]*domainfeed.FeedPageItem, error)
-	AddInboxItems(ctx context.Context, authorID int64, userIDs []int64, item *domainfeed.FeedPageItem, maxLen int64) error
+	BackfillInbox(ctx context.Context, authorID, userID int64, items []*domainfeed.FeedPageItem, maxLen int64) error
 }
 
 type Option func(*Service)
@@ -205,15 +206,7 @@ func (s *Service) backfillFollowFeed(ctx context.Context, userID int64, targetUs
 	if err != nil {
 		return err
 	}
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-		if err := s.backfiller.AddInboxItems(ctx, targetUserID, []int64{userID}, item, defaultBackfillInboxMaxLen); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.backfiller.BackfillInbox(ctx, targetUserID, userID, items, defaultBackfillInboxMaxLen)
 }
 
 func listResult(items []*domainrelation.UserItem, limit int) *ListResult {

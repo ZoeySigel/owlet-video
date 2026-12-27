@@ -276,18 +276,22 @@ func (a *App) refresh(c *gin.Context) {
 }
 
 func (a *App) logout(c *gin.Context) {
-	sid := ""
+	sid, subject := "", ""
 	if raw, err := c.Cookie("owlet_refresh"); err == nil {
 		if claims, e := a.parseToken(raw, "refresh"); e == nil {
-			sid = claims.SessionID
+			sid, subject = claims.SessionID, claims.Subject
 		}
 	}
 	if sid == "" {
 		if raw, present := accessCredential(c); present {
 			if claims, e := a.parseToken(raw, "access"); e == nil {
-				sid = claims.SessionID
+				sid, subject = claims.SessionID, claims.Subject
 			}
 		}
+	}
+	if expected := c.GetHeader("X-Owlet-Viewer"); expected != "" && subject != "" && expected != subject {
+		errorJSON(c, 409, "viewer_changed")
+		return
 	}
 	if sid != "" {
 		now := time.Now()

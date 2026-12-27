@@ -11,6 +11,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	middleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
 )
 
 // Every request already needs the current account role and status. Resolve
@@ -77,6 +79,7 @@ func accessCredential(c *gin.Context) (string, bool) {
 	raw, err := c.Cookie("owlet_access")
 	return raw, err != http.ErrNoCookie
 }
+
 func (a *App) authenticate(c *gin.Context, optional bool) {
 	raw, present := accessCredential(c)
 	if !present && optional {
@@ -114,7 +117,10 @@ func (a *App) authenticate(c *gin.Context, optional bool) {
 	}
 	c.Set("userID", uint(uid))
 	c.Set("userRole", account.Role)
+	c.Set(middleware.ContextUserIDKey, int64(uid))
+	c.Set(middleware.ContextRoleKey, account.Role)
 	c.Set("sessionID", claims.SessionID)
 	c.Next()
 }
+
 func (a *App) softAuth() gin.HandlerFunc { return func(c *gin.Context) { a.authenticate(c, true) } }

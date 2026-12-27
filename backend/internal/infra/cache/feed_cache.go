@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
-	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
-	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
-	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
+	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
+	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
+	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 )
 
 const hotWindowMinutes = 60
@@ -207,6 +208,34 @@ func videoStatToFeedStat(stat *domaininteraction.VideoStat) *domainfeed.FeedStat
 	}
 }
 
+// BackfillInbox adds an author's recent videos to one new follower in one pipeline.
+func (c *FeedCache) BackfillInbox(ctx context.Context, authorID, userID int64, items []*domainfeed.FeedPageItem, maxLen int64) error {
+	if authorID <= 0 || userID <= 0 {
+		return nil
+	}
+	if maxLen <= 0 {
+		maxLen = 1000
+	}
+	members := make([]redis.Z, 0, len(items))
+	for _, item := range items {
+		if item == nil || item.VideoID <= 0 || item.PublishedAt.IsZero() {
+			continue
+		}
+		members = append(members, redis.Z{Score: followingIndexScore(item.PublishedAt, item.VideoID), Member: followingIndexMember(item.VideoID, authorID, item.PublishedAt)})
+	}
+	if len(members) == 0 {
+		return nil
+	}
+	key := followingInboxKey(userID)
+	_, err := c.client.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.ZAdd(ctx, key, members...)
+		p.ZRemRangeByRank(ctx, key, 0, -maxLen-1)
+		p.Expire(ctx, key, followingIndexKeyTTL)
+		return nil
+	})
+	return err
+}
+
 func (c *FeedCache) AddInboxItems(ctx context.Context, authorID int64, userIDs []int64, item *domainfeed.FeedPageItem, maxLen int64) error {
 	if authorID <= 0 || item == nil || item.VideoID <= 0 || item.PublishedAt.IsZero() || len(userIDs) == 0 {
 		return nil
@@ -260,7 +289,7 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	}
 
 	pipe := c.client.Pipeline()
-	cardinalityCommands := make([]*redis.IntCmd, 0, len(keys))
+
 	rangeCommands := make([]*redis.StringSliceCmd, 0, len(keys))
 	minScore := "-inf"
 	maxScore := "+inf"
@@ -268,7 +297,7 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 		maxScore = fmt.Sprintf("(%f", followingIndexScore(cursor.PublishedAt, cursor.VideoID))
 	}
 	for _, key := range keys {
-		cardinalityCommands = append(cardinalityCommands, pipe.ZCard(ctx, key))
+
 		rangeCommands = append(rangeCommands, pipe.ZRevRangeByScore(ctx, key, &redis.ZRangeBy{
 			Min:   minScore,
 			Max:   maxScore,
@@ -279,21 +308,7 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 		return nil, false, err
 	}
 
-	hasIndex := false
-	for _, cmd := range cardinalityCommands {
-		count, err := cmd.Result()
-		if err != nil && err != redis.Nil {
-			return nil, false, err
-		}
-		if count > 0 {
-			hasIndex = true
-			break
-		}
-	}
-	if !hasIndex {
-		return nil, false, nil
-	}
-
+	allowedAuthors := int64Set(authorIDs)
 	seen := map[int64]struct{}{}
 	items := make([]*domainfeed.FeedPageItem, 0, limit*len(rangeCommands))
 	for commandIndex, cmd := range rangeCommands {
@@ -307,7 +322,7 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 				continue
 			}
 			if commandIndex > 0 && item.AuthorID > 0 {
-				allowedAuthors := int64Set(authorIDs)
+
 				if _, followed := allowedAuthors[item.AuthorID]; !followed {
 					continue
 				}
@@ -323,7 +338,7 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	if len(items) > limit {
 		items = items[:limit]
 	}
-	return items, true, nil
+	return items, len(items) > 0, nil
 }
 
 // AddHotScore 把一次互动热度写入 1 分钟粒度的热榜桶。

@@ -1,7 +1,6 @@
 package inframessage
 
 import (
-	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 	"context"
 	"errors"
 	"strings"
@@ -9,6 +8,8 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 )
 
 type Repository struct {
@@ -36,12 +37,7 @@ func (r *Repository) Create(ctx context.Context, message *domainmessage.Message,
 		IsRead:         false,
 	}
 
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&model).Error; err != nil {
-			return err
-		}
-		return nil
-	})
+	err := r.db.WithContext(ctx).Create(&model).Error
 	if err == nil {
 		return restore(model), true, nil
 	}
