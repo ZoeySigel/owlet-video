@@ -6,8 +6,9 @@ https://github.com/LeoninCS/GCFeed at commit
 
 Original author/project: LeoninCS / GCFeed. Import paths are adapted to
 `github.com/ZoeySigel/owlet-video/backend`. Owlet compatibility extensions and
-migration changes are tracked in `docs/gcfeed-migration.md`; these additions
-must not be represented as unmodified upstream code.
+migration changes are tracked in this repository, including
+[`core_migration.go`](core_migration.go) and the [upgrade guide](../deploy/architecture.md).
+These additions must not be represented as unmodified upstream code.
 
 The baseline has no LICENSE file in its repository tree. This attribution does
 not grant additional rights or relicense the upstream work.

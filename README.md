@@ -6,7 +6,7 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 
 界面采用银白与电光蓝的 Y2K / Retro Internet 风格，支持桌面端视频网格、独立播放页和移动端导航。
 
-[在线体验](https://owl-et.me) · [快速启动](#快速启动) · [开发与测试](#开发与测试) · [管理后台](docs/admin.md)
+[在线体验](https://owl-et.me) · [快速启动](#快速启动) · [开发与测试](#开发与测试) · [架构与升级指南](deploy/architecture.md)
 
 ## 功能
 
@@ -27,7 +27,7 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 
 - **结合内容与行为的推荐**：使用标题与简介的 Hash-Ngram 内容向量，结合观看兴趣、热度和新鲜度排序，同时排除近期曝光并打散作者。
 - **可恢复的视频上传**：以 5 MiB 分片上传文件，记录上传进度并校验 MD5，支持中断后继续上传。
-- **异步处理与可靠发布**：API 和 Worker 分别处理在线请求与后台任务；视频发布通过事务 Outbox 投递事件，RabbitMQ 承载互动处理、关注分发和内容向量生成。
+- **异步处理与可靠发布**：视频发布和 Outbox 记录在同一 MySQL 事务提交。Worker 通过 RabbitMQ 处理关注分发和向量生成。点赞与收藏成功返回时，状态和计数已在 MySQL 提交。
 - **缓存与依赖保护**：视频详情使用请求合并、重建锁和短期旧值兜底；登录、注册及互动入口提供限流，依赖调用设置超时。
 - **账号与内容管理**：管理操作检查账号角色和状态；改名、重置密码或停用账号会撤销其会话，视频下架保留媒体和互动记录，便于恢复。
 
@@ -38,14 +38,16 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 | 前端 | Next.js 16、React 19、TypeScript，静态导出 |
 | 后端 | Go 1.24、Gin、GORM，REST API 与独立 Worker |
 | 数据存储 | MySQL 8.4，保存账号、视频、互动、消息与观看事件 |
-| 缓存 | Redis 7，用于 Feed、视频详情、互动状态与通知分发 |
+| 缓存 | Redis 7，用于 Feed、视频详情、热度、计数与通知分发 |
 | 消息队列 | RabbitMQ 4，用于异步任务与事件消费 |
 | 部署 | Docker Compose、Nginx、Caddy、systemd |
 | 持续集成 | GitHub Actions，类型检查、测试、构建与手动生产发布 |
 
-前端与 API 通过同一域名提供服务。Nginx 或 Caddy 托管静态页面和媒体文件，并将 `/api/` 请求转发至 Go API。API 访问 MySQL、Redis 和 RabbitMQ，Worker 消费事件并执行后台任务。
+前端与 API 通过同一域名提供服务。Nginx 或 Caddy 托管静态页面和媒体文件，并将 `/api/` 请求转发至 Go API。API 直接访问 MySQL 和 Redis。只有 Worker 需要 RabbitMQ。队列暂停时，已提交的发布事件留在 Outbox，分发与向量生成相应延迟。
 
-后端业务按 `domain`、`application`、`infra` 和 `interfaces` 分层；服务入口负责运行装配、会话认证、上传、话题、私信和管理接口。API 与 Worker 使用同一个 Go 二进制，通过启动参数选择运行方式。
+[router.go](backend/router.go) 统一注册路由和权限中间件，[core.go](backend/core.go) 负责业务服务装配。会话与账号状态通过一次联查确认。Redis 为关注流提供候选视频，MySQL 复核作者关系和可见性。索引过期、结果不足或读取失败时，关注流回到 MySQL 分页。
+
+前端按页面管理请求生命周期。仅公开资源可复用短时缓存，账号切换会使旧请求失效。上传、互动等请求可携带 `X-Owlet-Viewer` 作为当前账号的前置条件。服务端从会话确认身份，账号不匹配时返回 HTTP 409 和 `viewer_changed`，客户端应重新读取账号并让用户确认操作。
 
 视频、封面、头像及上传临时文件存储在本地文件系统，数据库与媒体文件共同构成站点的持久化数据。
 
@@ -100,7 +102,7 @@ docker compose exec api /usr/local/bin/owlet-video invite
 docker compose exec api /usr/local/bin/owlet-video grant-admin YOUR_USERNAME
 ```
 
-刷新页面后，从管理入口或 `/?view=admin` 进入后台。操作范围与权限说明见 [管理后台](docs/admin.md)。
+刷新页面后，从管理入口或 `/?view=admin` 进入后台。管理接口会重新核对管理员角色和账号状态。视频下架保留媒体和互动记录，管理员可恢复。
 
 ### 常用操作
 
@@ -135,7 +137,6 @@ owlet-video/
 │   ├── src/                  # 页面、组件、API 客户端与上传逻辑
 │   └── scripts/              # 上传与导航测试
 ├── deploy/                   # 发布、备份、巡检与服务配置
-├── docs/                     # 设计、运维与使用文档
 ├── .github/workflows/        # CI 与生产发布工作流
 ├── .env.example              # 本地配置示例
 ├── compose.test.yml          # 独立测试依赖
@@ -165,6 +166,35 @@ npm run build
 
 集成测试通过 `TEST_MYSQL_DSN`、`TEST_REDIS_ADDR`、`TEST_REDIS_PASSWORD`、`TEST_RABBITMQ_URL` 及 `CORE_TEST_MYSQL_DSN`、`CORE_TEST_REDIS_ADDR`、`CORE_TEST_RABBITMQ_URL` 配置依赖。未配置相应依赖时，部分测试会跳过。请使用专用测试数据库与消息队列；`compose.test.yml` 提供独立端口的测试依赖，CI 会启动 MySQL、Redis 和 RabbitMQ 执行集成测试。
 
+### 隔离集成测试
+
+以下命令从项目根目录执行。测试会创建、清理数据库和队列，并清空专用 Redis 测试库，请勿连接共用或线上实例。上传测试需要临时目录所在磁盘有足够余量。
+
+```bash
+docker compose -f compose.test.yml up -d --wait
+export TEST_MYSQL_DSN='owlet_test:test-password@tcp(127.0.0.1:23306)/owlet_video_test?parseTime=True&charset=utf8mb4&loc=UTC'
+export CORE_TEST_MYSQL_DSN='root:test-root-password@tcp(127.0.0.1:23306)/mysql?parseTime=True&charset=utf8mb4&loc=UTC'
+export TEST_REDIS_ADDR=127.0.0.1:26379 CORE_TEST_REDIS_ADDR=127.0.0.1:26379
+export TEST_RABBITMQ_URL='amqp://owlet_test:test-password@127.0.0.1:25672/'
+export CORE_TEST_RABBITMQ_URL="$TEST_RABBITMQ_URL"
+(cd backend && go test -race -count=1 ./...)
+(cd deploy && python3 -B -m unittest test_monitor test_deploy)
+docker compose -f compose.test.yml down
+```
+
+### 浏览器端到端测试
+
+在独立的本地完整站点运行快速启动流程后，从项目根目录执行。此脚本仅接受本机地址，会消耗一个邀请码，创建账号并发布仓库内的 MP4 样片。它检查 Range 响应、H.264 实际播放、互动和刷新后的持久化。可设置 `CHROMIUM_PATH` 指向本机支持 H.264 的 Chromium。
+
+```bash
+npm install --prefix .tools/browser-tests --no-save playwright
+.tools/browser-tests/node_modules/.bin/playwright install chromium
+export NODE_PATH="$PWD/.tools/browser-tests/node_modules"
+E2E_ORIGIN=http://localhost:3000 \
+  INVITE="$(docker compose exec -T api /usr/local/bin/owlet-video invite | awk 'END{print $NF}')" \
+  node frontend/scripts/test-e2e.mjs
+```
+
 ## API 概览
 
 业务接口使用 `/api/v1` 前缀，以下路径均相对于此前缀：
@@ -180,11 +210,13 @@ npm run build
 | 观看与播放 | `POST /video-view-events`、`POST /playback-qos-reports` |
 | 管理后台 | `GET /admin/overview`、`GET /admin/users`、`GET /admin/videos` |
 
-完整路由与鉴权规则见 [main.go](backend/main.go)、[core.go](backend/core.go) 和 [admin.go](backend/admin.go)。
+完整路由与鉴权规则见 [router.go](backend/router.go)、[session.go](backend/session.go) 和 [admin.go](backend/admin.go)。
 
 `GET /livez` 检查 API 进程存活，`GET /healthz` 检查数据库与缓存状态。数据库不可用时返回 HTTP 503；Redis 不可用时返回 HTTP 200，并在响应体中标记 `status: degraded`。
 
 ## 部署与运行
+
+**从旧版升级前先暂停写入，排空旧互动队列。** 详细步骤、兼容范围、备份、巡检与回滚见[架构与升级指南](deploy/architecture.md)。
 
 本地环境使用 Docker Compose 和 Nginx。生产环境使用 Caddy 提供 HTTPS、静态文件托管和 API 反向代理，由 systemd 管理 API 与 Worker。
 
@@ -194,14 +226,12 @@ GitHub Actions 的 **Deploy production** 工作流通过手动触发发布：先
 
 ## 使用边界
 
-- 默认单个视频上限为 8 GiB，可通过后端 `MAX_MEDIA_BYTES` 调整；媒体存储使用本地文件系统。
+- 单个 MP4 上限 200 MiB，头像和封面各 10 MiB。`MAX_MEDIA_BYTES` 默认 8 GiB，用于创建上传时检查视频累计大小。另需预留 8 GiB 磁盘空间。暂存和媒体目录必须位于同一支持硬链接的文件系统。
 - 播放使用原始 MP4，未提供自动转码或多码率自适应播放，编码格式需受浏览器支持。
 - 视频下架会从站内列表与公开详情隐藏内容，但已知媒体直链仍可访问。
 - 前端采用静态导出和查询参数路由，视频分享地址为 `/?view=watch&id=<视频 ID>`。
 
 ## 相关文档
 
-- [管理后台使用说明](docs/admin.md)
-- [前端设计](docs/frontend-redesign.md)
-- [导航与加载性能](docs/navigation-performance.md)
+- [架构与升级指南](deploy/architecture.md)
 - [后端源码来源说明](backend/UPSTREAM.md)
