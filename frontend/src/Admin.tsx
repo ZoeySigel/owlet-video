@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, json, type User } from "./api";
-import { Avatar, Button, Empty, ErrorState, Icon, Loading, errorMessage, useResource } from "./ui";
+import { Avatar, Button, Empty, ErrorState, Icon, Loading, errorMessage } from "./ui";
+import { useResource } from "./useResource";
 
 type ManagedUser = User & { role: string; status: number; videoCount: number };
 type ManagedVideo = { id: number; userId: number; username: string; title: string; description: string; status: number; playUrl: string; coverUrl: string; size: number; likesCount: number; commentsCount: number; createdAt: string };

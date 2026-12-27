@@ -1,4 +1,4 @@
-import { refreshSession } from "./api";
+import { sessionSnapshot, refreshSession } from "./api";
 
 class UploadError extends Error {
   constructor(message: string, readonly status = 0) { super(message); }
@@ -7,7 +7,7 @@ class UploadError extends Error {
 // Transport progress is separate from server acknowledgement: a fully sent
 // chunk is not resumable until the server has verified and committed it.
 function sendChunk(path: string, part: Blob, hash: string, signal: AbortSignal,
-  progress: (loaded: number) => void): Promise<void> {
+  progress: (loaded: number) => void, viewer?: number): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new Error("upload_cancelled")); return; }
     const xhr = new XMLHttpRequest();
@@ -27,9 +27,11 @@ function sendChunk(path: string, part: Blob, hash: string, signal: AbortSignal,
       idle = setTimeout(() => { finish(new UploadError("upload_timeout")); xhr.abort(); }, 120000);
     };
     xhr.open("PUT", "/api/v1" + path);
+    if (viewer) xhr.setRequestHeader("X-Owlet-Viewer", String(viewer));
     xhr.timeout = 10 * 60 * 1000;
     xhr.setRequestHeader("X-Chunk-MD5", hash);
     xhr.upload.onprogress = (event) => {
+      if (settled) return;
       touch();
       progress(Math.min(event.loaded, part.size));
     };
@@ -51,13 +53,15 @@ function sendChunk(path: string, part: Blob, hash: string, signal: AbortSignal,
 
 export async function uploadChunk(path: string, part: Blob, hash: string,
   signal: AbortSignal, progress: (loaded: number) => void): Promise<void> {
+  const sent = sessionSnapshot();
   try {
-    await sendChunk(path, part, hash, signal, progress);
+    await sendChunk(path, part, hash, signal, progress, sent.viewer);
   } catch (error) {
     if (!(error instanceof UploadError) || error.status !== 401 || signal.aborted) throw error;
-    if (!(await refreshSession())) throw new Error("invalid_session");
+    if (!(await refreshSession(sent))) throw new Error("invalid_session");
+    signal.throwIfAborted();
     progress(0);
-    await sendChunk(path, part, hash, signal, progress);
+    await sendChunk(path, part, hash, signal, progress, sent.viewer);
   }
 }
 
