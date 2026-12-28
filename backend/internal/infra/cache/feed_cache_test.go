@@ -1,9 +1,9 @@
 package infracache
 
 import (
-	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
 	"context"
 	"encoding/json"
+	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
 	"testing"
 	"time"
 
@@ -11,31 +11,13 @@ import (
 )
 
 type actionStatFakeRedis struct {
-	hashes map[string]map[string]string
 	values map[string]string
 }
 
 func newActionStatFakeRedis() *actionStatFakeRedis {
 	return &actionStatFakeRedis{
-		hashes: map[string]map[string]string{},
 		values: map[string]string{},
 	}
-}
-
-func (r *actionStatFakeRedis) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
-	values := r.hashes[key]
-	if values == nil {
-		values = map[string]string{}
-	}
-	return redis.NewMapStringStringResult(values, nil)
-}
-
-func (r *actionStatFakeRedis) Get(ctx context.Context, key string) *redis.StringCmd {
-	value, ok := r.values[key]
-	if !ok {
-		return redis.NewStringResult("", redis.Nil)
-	}
-	return redis.NewStringResult(value, nil)
 }
 
 func (r *actionStatFakeRedis) Set(ctx context.Context, key string, value any, expiration time.Duration) *redis.StatusCmd {
@@ -63,85 +45,6 @@ func (r *actionStatFakeRedis) MGet(ctx context.Context, keys ...string) *redis.S
 	return redis.NewSliceResult(values, nil)
 }
 
-func TestActionStatAggregatesCounterShards(t *testing.T) {
-	ctx := context.Background()
-	videoID := int64(1001)
-	redisClient := newActionStatFakeRedis()
-	redisClient.hashes[interactionStatCounterBaseKey(videoID)] = map[string]string{
-		"like_count":     "10",
-		"comment_count":  "3",
-		"favorite_count": "4",
-	}
-	redisClient.hashes[interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(42))] = map[string]string{
-		"like_count":     "1",
-		"favorite_count": "1",
-	}
-	redisClient.hashes[interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(43))] = map[string]string{
-		"like_count": "-1",
-	}
-	redisClient.hashes[interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(44))] = map[string]string{
-		"like_count": "1",
-	}
-
-	stat, err := actionStat(ctx, redisClient, interactionStatCounterBaseKey(videoID), interactionStatCounterShardKeys(videoID), feedStatKey(videoID), videoID, nil)
-	if err != nil {
-		t.Fatalf("actionStat: %v", err)
-	}
-	if stat.LikeCount != 11 || stat.FavoriteCount != 5 || stat.CommentCount != 3 {
-		t.Fatalf("unexpected stat: %+v", stat)
-	}
-}
-
-func TestActionStatFallsBackToInitialStat(t *testing.T) {
-	ctx := context.Background()
-	videoID := int64(1002)
-	redisClient := newActionStatFakeRedis()
-	initial := &domaininteraction.VideoStat{
-		VideoID:       videoID,
-		LikeCount:     7,
-		CommentCount:  2,
-		FavoriteCount: 1,
-	}
-	redisClient.hashes[interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(42))] = map[string]string{
-		"like_count":     "1",
-		"favorite_count": "-1",
-	}
-
-	stat, err := actionStat(ctx, redisClient, interactionStatCounterBaseKey(videoID), interactionStatCounterShardKeys(videoID), feedStatKey(videoID), videoID, initial)
-	if err != nil {
-		t.Fatalf("actionStat: %v", err)
-	}
-	if stat.LikeCount != 8 || stat.FavoriteCount != 0 || stat.CommentCount != 2 {
-		t.Fatalf("unexpected stat: %+v", stat)
-	}
-}
-
-func TestGetStatsReadsShardedCountersOnJSONMiss(t *testing.T) {
-	ctx := context.Background()
-	videoID := int64(1003)
-	redisClient := newActionStatFakeRedis()
-	redisClient.hashes[interactionStatCounterBaseKey(videoID)] = map[string]string{
-		"like_count":     "2",
-		"comment_count":  "1",
-		"favorite_count": "0",
-	}
-	redisClient.hashes[interactionStatCounterShardKey(videoID, interactionStatCounterShardIndex(42))] = map[string]string{
-		"like_count":     "1",
-		"favorite_count": "1",
-	}
-	stats, err := getStats(ctx, redisClient, []int64{videoID})
-	if err != nil {
-		t.Fatalf("GetStats: %v", err)
-	}
-	stat := stats[videoID]
-	if stat == nil || stat.LikeCount != 3 || stat.FavoriteCount != 1 || stat.CommentCount != 1 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-	if _, ok := redisClient.values[feedStatKey(videoID)]; !ok {
-		t.Fatalf("expected sharded stat to be written back to JSON cache")
-	}
-}
-
 func TestSetVideoStatWritesJSONCache(t *testing.T) {
 	ctx := context.Background()
 	videoID := int64(1005)
@@ -167,17 +70,13 @@ func TestSetVideoStatWritesJSONCache(t *testing.T) {
 	}
 }
 
-func TestActionStatBaseInitUsesInitialStat(t *testing.T) {
-	videoID := int64(1004)
-	initial := &domaininteraction.VideoStat{
-		VideoID:       videoID,
-		LikeCount:     1,
-		CommentCount:  1,
-		FavoriteCount: 1,
-	}
-
-	stat := actionStatBaseInit(videoID, initial)
-	if stat != initial {
-		t.Fatalf("unexpected stat: %+v", stat)
+func TestMissingOrMismatchedStatsRequireDatabaseFallback(t *testing.T) {
+	r := newActionStatFakeRedis()
+	r.values["video:stat:v1:1"] = `{"VideoID":1,"LikeCount":42}`
+	r.values[feedStatKey(2)] = `{"VideoID":99,"LikeCount":42}`
+	r.values[feedStatKey(3)] = "broken"
+	stats, err := getStats(context.Background(), r, []int64{1, 2, 3})
+	if err != nil || len(stats) != 0 {
+		t.Fatalf("untrusted counts: %v %v", stats, err)
 	}
 }

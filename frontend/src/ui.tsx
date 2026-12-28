@@ -1,11 +1,11 @@
 import {
-  useCallback,
   useEffect,
   useState,
   type ButtonHTMLAttributes,
   type ReactNode,
 } from "react";
-import { cachedPublic, readResource, rememberVideo, type User, type Video } from "./api";
+import type { Common } from "./navigation";
+import { rememberVideo, type User, type Video } from "./api";
 
 const paths: Record<string, ReactNode> = {
   grid: (
@@ -199,35 +199,17 @@ export function Loading({ cards = false }: { cards?: boolean }) {
     </div>
   );
 }
-export function useResource<T>(path: string | null) {
-  const [data, setData] = useState<T | null>(() => cachedPublic<T>(path));
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(!!path && cachedPublic<T>(path) === null);
-  const [version, setVersion] = useState(0);
-  const reload = useCallback(() => setVersion((v) => v + 1), []);
-  useEffect(() => {
-    let active = true;
-    const cached = cachedPublic<T>(path);
-    setData(cached);
-    setError("");
-    setLoading(!!path && cached === null);
-    if (path)
-      void readResource<T>(path, version > 0)
-        .then((value) => {
-          if (active) setData(value);
-        })
-        .catch((err) => {
-          if (active) setError(errorMessage(err));
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
-    return () => {
-      active = false;
-    };
-  }, [path, version]);
-  return { data, setData, error, loading, reload };
+export function LoginRequired({ navigate }: Pick<Common, "navigate">) {
+  return (
+    <Empty
+      title="请先登录"
+      body="登录后即可使用此功能。注册需要邀请码。"
+      action="登录 / 注册"
+      onAction={() => navigate("account")}
+    />
+  );
 }
+
 export function errorMessage(error: unknown) {
   if (error instanceof Error && error.name === "TimeoutError") return "请求超时，请检查网络后重新提交，已上传的分片会保留。";
   const code = error instanceof Error ? error.message : String(error);
@@ -241,6 +223,7 @@ export function errorMessage(error: unknown) {
     invalid_video: "请检查视频标题和简介的长度。",
     invalid_page: "页码无效，请重新加载列表。",
     login_required: "请先登录后继续操作。",
+    viewer_changed: "登录账号已切换，请刷新页面后再操作。",
     invalid_session: "登录已过期，请重新登录。",
     invalid_credentials: "用户名或密码不正确，请检查后重试。",
     invalid_registration: "请检查用户名、密码和邀请码。",
@@ -251,6 +234,11 @@ export function errorMessage(error: unknown) {
     invalid_comment: "评论内容为空或过长，请修改后重试。",
     invalid_message: "消息内容为空或过长，请修改后重试。",
     rate_limited: "操作过于频繁，请稍后重试。",
+    already_published: "此视频已发布，请在个人主页查看。",
+    upload_expired: "上传已过期，请重新提交。",
+    invalid_image: "请选择不超过 10 MB 的 JPG、PNG 或 WebP 图片。",
+    media_capacity_reached: "站点媒体容量已满，请联系管理员。",
+    disk_space_low: "站点存储空间不足，请联系管理员。",
     upload_timeout: "上传连接长时间无响应，已中断。请检查网络后重新提交，已完成的分片会保留。",
     upload_network_error: "上传连接中断。请检查网络或代理后重新提交，可继续上传。",
     upload_cancelled: "上传已中断，重新提交可继续上传。",

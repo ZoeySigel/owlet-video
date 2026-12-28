@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
 	infrajwt "github.com/ZoeySigel/owlet-video/backend/internal/infra/jwt"
 	interfaceshttpfeed "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/feed"
 	interfaceshttpmiddleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
-
-	"github.com/gin-gonic/gin"
 )
 
 type feedAPIResponse struct {
@@ -354,6 +354,23 @@ func (r *memoryFeedRepo) ListHotPage(ctx context.Context, cursor *domainfeed.Hot
 	return items[:limit], nil
 }
 
+func (r *memoryFeedRepo) CanShowFollowing(ctx context.Context, viewerID int64, ids []int64) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	allowed := make(map[int64]bool)
+	for _, item := range r.items {
+		if _, ok := r.following[viewerID][item.AuthorID]; ok {
+			allowed[item.VideoID] = true
+		}
+	}
+	for _, id := range ids {
+		if !allowed[id] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // ListFollowingPage 模拟关注流 MySQL 兜底：按关注关系读取公开视频。
 func (r *memoryFeedRepo) ListFollowingPage(ctx context.Context, viewerID int64, cursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
 	r.mu.Lock()
@@ -617,6 +634,24 @@ func TestFollowingFeedUsesRedisIndex(t *testing.T) {
 	}
 	if repo.FollowingCalls() != 0 || repo.FollowingPullAuthorCalls() != 1 {
 		t.Fatalf("unexpected following repo calls: page=%d authors=%d", repo.FollowingCalls(), repo.FollowingPullAuthorCalls())
+	}
+}
+
+func TestFollowingFeedRejectsStaleAndIncompleteInbox(t *testing.T) {
+	repo := newMemoryFeedRepo(seedFollowingFeedItems())
+	repo.FollowForTest(42, 100)
+	cache := newMemoryFeedCache()
+	svc := applicationfeed.New(repo, applicationfeed.WithFeedCache(cache))
+	for _, index := range []int{1, 3} {
+		v := seedFollowingFeedItems()[index]
+		cache.AddInboxItemsForTest([]int64{42}, &domainfeed.FeedPageItem{VideoID: v.VideoID, PublishedAt: v.PublishedAt})
+		result, err := svc.GetFeed(context.Background(), applicationfeed.FeedRequest{Scene: domainfeed.SceneFollowing, ViewerID: 42, Limit: 1})
+		if err != nil || len(result.Items) != 1 || result.Items[0].VideoID != 4 || !result.HasMore {
+			t.Fatalf("following page: %+v, %v", result, err)
+		}
+	}
+	if repo.FollowingCalls() != 2 {
+		t.Fatal("expected SQL fallback for both pages")
 	}
 }
 

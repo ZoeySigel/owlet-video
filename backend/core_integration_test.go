@@ -154,7 +154,6 @@ func TestCoreMigrationAndCompatibility(t *testing.T) {
 	if err := a.initCore(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.core.mq.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- a.coreWorker(ctx) }()

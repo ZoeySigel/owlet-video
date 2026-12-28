@@ -1,13 +1,14 @@
 package applicationmessage
 
 import (
-	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"time"
+
+	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 )
 
 const defaultMessageLimit = 20
@@ -17,7 +18,8 @@ var ErrSaveMessageFailed = errors.New("failed to save message")
 var ErrUpdateMessageFailed = errors.New("failed to update message")
 
 type Service struct {
-	repo domainmessage.Repository
+	repo   domainmessage.Repository
+	signal func(context.Context, int64)
 }
 
 type CreateResult struct {
@@ -48,6 +50,13 @@ func New(repo domainmessage.Repository) *Service {
 	return &Service{repo: repo}
 }
 
+// WithChangeSignal registers a best-effort wake-up after durable changes.
+// Set this once when constructing the service, before accepting requests.
+func (s *Service) WithChangeSignal(signal func(context.Context, int64)) *Service {
+	s.signal = signal
+	return s
+}
+
 // CreateFromEvent 将内部事件转换成用户消息，eventID/idempotencyKey 命中时返回既有消息。
 func (s *Service) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (*CreateResult, error) {
 	return s.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, idempotencyKey, 0, "", "")
@@ -69,6 +78,9 @@ func (s *Service) CreateFromActorEvent(ctx context.Context, userID int64, messag
 	created, inserted, err := s.repo.Create(ctx, message, idempotencyKey)
 	if err != nil {
 		return nil, ErrSaveMessageFailed
+	}
+	if inserted && s.signal != nil {
+		s.signal(ctx, userID)
 	}
 	return &CreateResult{Message: created, Created: inserted}, nil
 }
@@ -141,6 +153,9 @@ func (s *Service) MarkRead(ctx context.Context, userID int64, messageIDs []int64
 	count, err := s.repo.MarkRead(ctx, userID, ids)
 	if err != nil {
 		return nil, ErrUpdateMessageFailed
+	}
+	if count > 0 && s.signal != nil {
+		s.signal(ctx, userID)
 	}
 	return &MarkReadResult{UpdatedCount: count}, nil
 }

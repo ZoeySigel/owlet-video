@@ -1,7 +1,6 @@
 "use client";
 
-import { useState } from "react";
-import SparkMD5 from "spark-md5";
+import { useEffect, useRef, useState } from "react";
 import {
   Button,
   Empty,
@@ -10,25 +9,8 @@ import {
   PageHeading,
   errorMessage,
 } from "./ui";
-import { api, json, type User, type Video } from "./api";
-import { uploadChunk, uploadProgress } from "./upload";
-
-const CHUNK = 5 * 1024 * 1024;
-const MAX = 200 * 1024 * 1024;
-
-async function hashFile(
-  file: File,
-  progress: (fraction: number) => void,
-): Promise<string> {
-  const spark = new SparkMD5.ArrayBuffer();
-  for (let start = 0; start < file.size; start += CHUNK) {
-    spark.append(
-      await file.slice(start, Math.min(start + CHUNK, file.size)).arrayBuffer(),
-    );
-    progress(Math.min((start + CHUNK) / file.size, 1));
-  }
-  return spark.end();
-}
+import type { User } from "./api";
+import { MAX_VIDEO_BYTES, publishVideo } from "./publishVideo";
 
 export default function Publish({
   user,
@@ -50,129 +32,39 @@ export default function Publish({
   const [phase, setPhase] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
   const publish = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!file || !user || busy) return;
-    if (file.size > MAX || file.size < 1 || !/\.mp4$/i.test(file.name)) {
+    if (!file || !user || active.current) return;
+    if (file.size > MAX_VIDEO_BYTES || file.size < 1 || !/\.mp4$/i.test(file.name)) {
       alert("请选择不超过 200 MB 的 MP4 视频");
       return;
     }
+    const controller = new AbortController();
+    active.current = controller;
     setBusy(true);
     setError("");
-    setProgress(0);
     try {
-      setPhase("正在校验视频");
-      const md5 = await hashFile(file, (f) => setProgress(Math.round(f * 15)));
-      setPhase("正在准备上传");
-      const key = `owlet-upload:${user.id}:${md5}`;
-      let uploadId = localStorage.getItem(key) || "";
-      let uploaded: number[] = [];
-      if (uploadId) {
-        try {
-          const status = await api<{
-            uploaded: number[];
-            completed: boolean;
-            published: boolean;
-          }>("/uploads/" + uploadId, { signal: AbortSignal.timeout(30000) });
-          if (status.published) {
-            uploadId = "";
-          } else if (status.completed) {
-            uploaded = Array.from(
-              { length: Math.ceil(file.size / CHUNK) },
-              (_, i) => i,
-            );
-          } else {
-            uploaded = status.uploaded || [];
-          }
-        } catch (err) {
-          if (err instanceof Error && ["upload_not_found", "invalid_upload"].includes(err.message)) uploadId = "";
-          else throw err;
-        }
-      }
-      if (!uploadId) {
-        const init = await api<{ id: string }>("/uploads", {
-          method: "POST",
-          signal: AbortSignal.timeout(30000),
-          body: json({
-            md5,
-            size: file.size,
-            chunks: Math.ceil(file.size / CHUNK),
-          }),
-        });
-        uploadId = init.id;
-        localStorage.setItem(key, uploadId);
-      }
-      const count = Math.ceil(file.size / CHUNK);
-      const done = new Set(uploaded);
-      const inFlight = new Map<number, number>();
-      const updateProgress = () => setProgress(uploadProgress(file.size, CHUNK, done, inFlight));
-      const controller = new AbortController();
-      let firstError: unknown;
-      let cursor = 0;
-      let stopped = false;
-      setPhase("正在上传");
-      updateProgress();
-      const worker = async () => {
-        try {
-          while (cursor < count && !stopped) {
-            const i = cursor++;
-            if (done.has(i)) continue;
-            const part = file.slice(
-              i * CHUNK,
-              Math.min((i + 1) * CHUNK, file.size),
-            );
-            const bytes = await part.arrayBuffer();
-            const hash = SparkMD5.ArrayBuffer.hash(bytes);
-            if (stopped) return;
-            await uploadChunk("/uploads/" + uploadId + "/chunks/" + i, part, hash,
-              controller.signal, (loaded) => { inFlight.set(i, loaded); updateProgress(); });
-            done.add(i);
-            inFlight.delete(i);
-            updateProgress();
-          }
-        } catch (err) {
-          if (!stopped) firstError = err;
-          stopped = true;
-          controller.abort();
-          throw err;
-        }
-      };
-      const results = await Promise.allSettled(
-        Array.from({ length: Math.min(3, count) }, worker),
+      const video = await publishVideo(
+        { file, cover, title, description }, controller.signal,
+        (phase, percent) => {
+          if (controller.signal.aborted) return;
+          setPhase(phase);
+          setProgress(percent);
+        },
       );
-      const failure = results.find(
-        (r): r is PromiseRejectedResult => r.status === "rejected",
-      );
-      if (failure) throw firstError || failure.reason;
-      setPhase("正在处理视频");
-      await api("/uploads/" + uploadId + "/complete", { method: "POST", signal: AbortSignal.timeout(120000) });
-      let coverId = "";
-      if (cover) {
-        setPhase("正在上传封面");
-        const form = new FormData();
-        form.set("file", cover);
-        const result = await api<{ coverId: string }>("/covers", {
-          method: "POST",
-          signal: AbortSignal.timeout(120000),
-          body: form,
-        });
-        coverId = result.coverId;
-      }
-      setPhase("正在发布");
-      const video = await api<Video>("/videos", {
-        method: "POST",
-        signal: AbortSignal.timeout(30000),
-        body: json({ uploadId, title, description, coverId }),
-      });
-      localStorage.removeItem(key);
+      if (controller.signal.aborted) return;
       setProgress(100);
       alert("发布成功");
       navigate("watch", { id: String(video.id) });
     } catch (err) {
+      if (controller.signal.aborted) return;
       setError(errorMessage(err));
-      setPhase("上传中断；重新提交可续传");
+      setPhase("上传中断，重新提交可续传");
     } finally {
-      setBusy(false);
+      active.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   };
   if (!user)

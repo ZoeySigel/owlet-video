@@ -8,11 +8,31 @@ spec.loader.exec_module(monitor)
 
 
 class MonitorTests(unittest.TestCase):
+    core = ('owlet.core.action_changed', 'owlet.core.published', 'owlet.core.embedding')
+    legacy = ('owlet.events', 'owlet.retry', 'owlet.dead') + core
+    current = legacy + tuple(name + '.dead' for name in core)
+
+    @staticmethod
+    def rows(names):
+        return '\n'.join(name + ' 0 0' for name in names)
+
     def test_core_queue_backlog_is_monitored(self):
-        rows = '\n'.join(name+' 0 0' for name in ('owlet.events','owlet.retry','owlet.dead','owlet.core.action_changed','owlet.core.published','owlet.core.embedding'))
-        self.assertTrue(monitor.queues_healthy(rows))
-        self.assertFalse(monitor.queues_healthy(rows.replace('owlet.core.embedding 0 0','owlet.core.embedding 200 0')))
-        self.assertFalse(monitor.queues_healthy('owlet.events 0 0\nowlet.retry 0 0\nowlet.dead 0 0'))
+        for names in (self.legacy, self.current):
+            rows = self.rows(names)
+            self.assertTrue(monitor.queues_healthy(rows))
+            self.assertFalse(monitor.queues_healthy(rows.replace(
+                'owlet.core.embedding 0 0', 'owlet.core.embedding 199 1')))
+            self.assertFalse(monitor.queues_healthy(rows.replace('owlet.dead 0 0', 'owlet.dead 1 0')))
+        self.assertFalse(monitor.queues_healthy(self.rows(self.legacy[:3])))
+
+    def test_missing_or_nonempty_per_consumer_dead_letter_queues(self):
+        rows = self.rows(self.current)
+        for name in self.core:
+            with self.subTest(queue=name):
+                empty = name + '.dead 0 0'
+                for value in ('', name + '.dead 1 0', name + '.dead 0 1'):
+                    self.assertFalse(monitor.queues_healthy(rows.replace(empty, value)))
+
     def test_failure_and_recovery_hysteresis(self):
         state = {}
         for i in range(3):

@@ -11,10 +11,24 @@ import urllib.request
 STATE = Path('/var/lib/owlet-video-monitor/state.json')
 
 def queues_healthy(rows):
-    queues = {parts[0]: int(parts[1])+int(parts[2]) for line in rows.splitlines() if len(parts := line.split()) == 3 and parts[0].startswith('owlet.')}
-    required = ['owlet.events', 'owlet.retry', 'owlet.dead']
-    required += ['owlet.core.action_changed', 'owlet.core.published', 'owlet.core.embedding']
-    return all(name in queues for name in required) and queues['owlet.dead'] == 0 and sum(queues.values()) < 200
+    queues = {}
+    for line in rows.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0].startswith('owlet.'):
+            queues[parts[0]] = int(parts[1]) + int(parts[2])
+
+    core = {'owlet.core.action_changed', 'owlet.core.published', 'owlet.core.embedding'}
+    required = {'owlet.events', 'owlet.retry', 'owlet.dead'} | core
+    # Old workers have no per-consumer dead-letter queues. Once the new
+    # topology appears, a missing queue is a fault even before the next retry.
+    parking = {name + '.dead' for name in core}
+    if parking.intersection(queues):
+        required.update(parking)
+    return (
+        required.issubset(queues)
+        and all(count == 0 for name, count in queues.items() if name.endswith('.dead'))
+        and sum(queues.values()) < 200
+    )
 
 
 def run(args):

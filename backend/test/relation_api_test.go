@@ -9,14 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
+	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
 	applicationrelation "github.com/ZoeySigel/owlet-video/backend/internal/application/relation"
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
 	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	infrajwt "github.com/ZoeySigel/owlet-video/backend/internal/infra/jwt"
 	interfaceshttpmiddleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
 	interfaceshttprelation "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/relation"
-
-	"github.com/gin-gonic/gin"
 )
 
 type relationFollowAPIResponse struct {
@@ -504,15 +505,14 @@ func (b *memoryFollowFeedBackfiller) ListAuthorRecentVideos(ctx context.Context,
 	return items, nil
 }
 
-func (b *memoryFollowFeedBackfiller) AddInboxItems(ctx context.Context, authorID int64, userIDs []int64, item *domainfeed.FeedPageItem, maxLen int64) error {
+func (b *memoryFollowFeedBackfiller) BackfillInbox(ctx context.Context, authorID, userID int64, items []*domainfeed.FeedPageItem, maxLen int64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.writes = append(b.writes, backfillWrite{
-		AuthorID: authorID,
-		UserIDs:  append([]int64(nil), userIDs...),
-		VideoID:  item.VideoID,
-		MaxLen:   maxLen,
-	})
+	for _, item := range items {
+		if item != nil {
+			b.writes = append(b.writes, backfillWrite{AuthorID: authorID, UserIDs: []int64{userID}, VideoID: item.VideoID, MaxLen: maxLen})
+		}
+	}
 	return nil
 }
 
@@ -534,24 +534,7 @@ func newMemoryRelationMessageWriter() *memoryRelationMessageWriter {
 	}
 }
 
-func (w *memoryRelationMessageWriter) CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if _, exists := w.seen[eventID]; exists {
-		return nil, nil
-	}
-	w.seen[eventID] = struct{}{}
-	w.messages = append(w.messages, memoryRelationMessage{
-		UserID:  userID,
-		Type:    messageType,
-		Title:   title,
-		EventID: eventID,
-	})
-	return nil, nil
-}
-
-func (w *memoryRelationMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error) {
+func (w *memoryRelationMessageWriter) CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (*applicationmessage.CreateResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

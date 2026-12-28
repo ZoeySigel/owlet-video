@@ -1,21 +1,11 @@
 import { test, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createRequire } from "node:module";
-import ts from "typescript";
+import { compile } from "./test-modules.mjs";
 
-// Compile only the transport and its API dependency; no browser or real account
-// is involved. Each test drives server responses independently of byte progress.
-const temp = mkdtempSync(join(tmpdir(), "owlet-upload-test-"));
-for (const name of ["api", "upload"]) {
-  const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
-  writeFileSync(join(temp, `${name}.js`), ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  }).outputText);
-}
-const { uploadChunk, uploadProgress } = createRequire(import.meta.url)(join(temp, "upload.js"));
+const load = compile("api", "upload", "publishVideo");
+const { uploadChunk, uploadProgress } = load("upload");
+const { publishVideo } = load("publishVideo");
+const { bindViewer } = load("api");
 const originalXHR = globalThis.XMLHttpRequest;
 const originalFetch = globalThis.fetch;
 class XHR {
@@ -31,8 +21,8 @@ class XHR {
   respond(status, body = {}) { this.status = status; this.responseText = JSON.stringify(body); this.onload(); }
 }
 globalThis.XMLHttpRequest = XHR;
-afterEach(() => { XHR.requests = []; globalThis.fetch = originalFetch; });
-after(() => { globalThis.XMLHttpRequest = originalXHR; rmSync(temp, { recursive: true, force: true }); });
+afterEach(() => { bindViewer(); XHR.requests = []; globalThis.fetch = originalFetch; });
+after(() => { globalThis.XMLHttpRequest = originalXHR; });
 const part = new Blob([new Uint8Array(100)]);
 
 test("resume includes confirmed bytes and partial final chunk", () => {
@@ -107,4 +97,87 @@ test("a rejected refreshed session stops instead of refreshing indefinitely", as
   XHR.requests[1].respond(401, { error: "invalid_session" });
   await assert.rejects(request, /invalid_session/);
   assert.equal(XHR.requests.length, 2);
+});
+
+const draft = (size = 100) => ({
+  file: new File([new Uint8Array(size)], "test.mp4"),
+  title: "test", description: "sample", cover: null,
+});
+const result = data => ({ ok: true, status: 200, json: async () => data });
+function serveUpload(status) {
+  const requests = [];
+  globalThis.fetch = async (path, init) => {
+    const route = path.slice("/api/v1".length);
+    requests.push([init.method || "GET", route]);
+    switch (route) {
+      case "/uploads": return result({ id: "resumed" });
+      case "/uploads/resumed": return result(status);
+      case "/uploads/resumed/complete": return result({});
+      case "/videos":
+        assert.equal(JSON.parse(init.body).uploadId, "resumed");
+        return result({ id: 7 });
+      default: throw new Error("unexpected " + route);
+    }
+  };
+  return requests;
+}
+
+test("an assembled session returned by init goes straight to publish without browser storage", async () => {
+  const requests = serveUpload({ uploaded: [], completed: true, published: false });
+  const video = await publishVideo(draft(), new AbortController().signal, () => {});
+  assert.equal(video.id, 7);
+  assert.deepEqual(requests, [["POST", "/uploads"], ["GET", "/uploads/resumed"], ["POST", "/videos"]]);
+  assert.equal(XHR.requests.length, 0);
+});
+
+test("resumption sends only missing chunks and waits for their acknowledgement", async () => {
+  const requests = serveUpload({ uploaded: [0], completed: false, published: false });
+  bindViewer(42);
+  const progress = [];
+  const video = publishVideo(draft(5 * 1024 * 1024 + 1), new AbortController().signal,
+    (_, value) => progress.push(value));
+  await waitForChunks(1);
+  assert.equal(XHR.requests[0].url, "/api/v1/uploads/resumed/chunks/1");
+  assert.equal(XHR.requests[0].headers["X-Owlet-Viewer"], "42");
+  assert.equal(XHR.requests[0].body.size, 1);
+  assert.equal(requests.length, 2);
+  XHR.requests[0].respond(200);
+  assert.equal((await video).id, 7);
+  assert.deepEqual(requests.slice(2), [["POST", "/uploads/resumed/complete"], ["POST", "/videos"]]);
+  assert.deepEqual(progress, [...progress].sort((a, b) => a - b));
+});
+
+async function waitForChunks(count) {
+  const until = Date.now() + 5000;
+  while (XHR.requests.length < count && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(XHR.requests.length, count);
+}
+
+test("leaving the page aborts active chunks and prevents completion or publish", async () => {
+  const requests = serveUpload({ uploaded: [], completed: false, published: false });
+  const controller = new AbortController();
+  const video = publishVideo(draft(), controller.signal, () => {});
+  await waitForChunks(1);
+  controller.abort();
+  await assert.rejects(video, /upload_cancelled/);
+  assert.equal(XHR.requests[0].aborted, true);
+  assert.equal(requests.length, 2);
+});
+
+test("the first failed chunk cancels siblings without hiding the cause", async () => {
+  const requests = serveUpload({ uploaded: [], completed: false, published: false });
+  const video = publishVideo(draft(5 * 1024 * 1024 + 1), new AbortController().signal, () => {});
+  await waitForChunks(2);
+  XHR.requests[1].respond(400, { error: "chunk_checksum_mismatch" });
+  await assert.rejects(video, /chunk_checksum_mismatch/);
+  assert.equal(XHR.requests[0].aborted, true);
+  assert.equal(requests.length, 2);
+});
+
+test("a publish race stops before creating another video", async () => {
+  const requests = serveUpload({ uploaded: [], completed: true, published: true });
+  await assert.rejects(publishVideo(draft(), new AbortController().signal, () => {}), /already_published/);
+  assert.equal(requests.length, 2);
 });

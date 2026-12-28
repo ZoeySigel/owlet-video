@@ -1,4 +1,14 @@
 name: owlet-gcfeed
+x-storage: &storage
+  MYSQL_DSN: owlet_core:${MYSQL_PASSWORD:-local-app-password}@tcp(mysql:3306)/owlet_gcfeed?charset=utf8mb4&parseTime=True&loc=UTC
+  DATA_DIR: /var/lib/owlet-video
+x-runtime: &runtime
+  <<: *storage
+  REDIS_ADDR: redis:6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-local-redis-password}
+  PPROF_ENABLED: ${PPROF_ENABLED:-false}
+  REDIS_TIMEOUT: ${REDIS_TIMEOUT:-200ms}
+  DB_TIMEOUT: ${DB_TIMEOUT:-3s}
 services:
   mysql:
     image: mysql:8.4
@@ -42,29 +52,25 @@ services:
   api:
     build: ./backend
     command: ["api"]
-    environment: &app-env
+    stop_grace_period: 15s
+    environment:
+      <<: *runtime
       ADDR: 0.0.0.0:8080
-      MYSQL_DSN: owlet_core:${MYSQL_PASSWORD:-local-app-password}@tcp(mysql:3306)/owlet_gcfeed?charset=utf8mb4&parseTime=True&loc=UTC
-      REDIS_ADDR: redis:6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-local-redis-password}
-      RABBITMQ_URL: amqp://${RABBITMQ_USER:-owlet}:${RABBITMQ_PASSWORD:-local-rabbit-password}@rabbitmq:5672/
       JWT_SECRET: ${JWT_SECRET:-replace-this-with-at-least-32-random-characters}
       PUBLIC_URL: http://localhost:3000
-      DATA_DIR: /var/lib/owlet-video
       SECURE_COOKIES: "false"
-      PPROF_ENABLED: ${PPROF_ENABLED:-false}
-      REDIS_TIMEOUT: ${REDIS_TIMEOUT:-200ms}
-      DB_TIMEOUT: ${DB_TIMEOUT:-3s}
     volumes: ["./data-core:/var/lib/owlet-video"]
     depends_on:
       core-init: { condition: service_completed_successfully }
       mysql: { condition: service_healthy }
       redis: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
   worker:
+    restart: on-failure
     build: ./backend
     command: ["worker"]
-    environment: *app-env
+    environment:
+      <<: *runtime
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-owlet}:${RABBITMQ_PASSWORD:-local-rabbit-password}@rabbitmq:5672/
     volumes: ["./data-core:/var/lib/owlet-video"]
     depends_on:
       core-init: { condition: service_completed_successfully }
@@ -74,13 +80,11 @@ services:
   core-init:
     build: ./backend
     command: ["init-core"]
-    environment: *app-env
+    environment: *storage
     volumes: ["./data-core:/var/lib/owlet-video"]
     depends_on:
       storage-init: { condition: service_completed_successfully }
       mysql: { condition: service_healthy }
-      redis: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
   storage-init:
     image: alpine:3.21
     command: ["sh", "-c", "mkdir -p /data/media /data/tmp && chown -R 100:101 /data"]

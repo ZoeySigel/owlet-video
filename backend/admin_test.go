@@ -55,7 +55,7 @@ func TestAdminPermissionsAndAccountLifecycle(t *testing.T) {
 	if w := callAPI(a, "GET", "/api/v1/admin/users?q=%25%27%20OR%201%3D1--", "", ownerCookies); w.Code != 200 || !strings.Contains(w.Body.String(), `"total":0`) {
 		t.Fatal("literal search failed", w.Body.String())
 	}
-	// Warm session cache first, then disable. A cached access token must fail.
+	// A previously valid token must fail immediately after disable.
 	if w := callAPI(a, "GET", "/api/v1/auth/me", "", targetCookies); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
@@ -64,7 +64,7 @@ func TestAdminPermissionsAndAccountLifecycle(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	if w := callAPI(a, "GET", "/api/v1/auth/me", "", targetCookies); w.Code != 401 && w.Code != 403 {
-		t.Fatal("disabled cached session accepted", w.Code)
+		t.Fatal("disabled session accepted", w.Code)
 	}
 	if w := callAPI(a, "POST", "/api/v1/auth/refresh", "", targetCookies); w.Code != 403 {
 		t.Fatal("disabled refresh accepted", w.Code)
@@ -121,7 +121,7 @@ func TestAdminVideoModerationWithWarmCaches(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	pendingID := fmt.Sprintf("moderated-publish-%d", v.ID)
-	if err := a.processEvent(context.Background(), event{ID: pendingID, Kind: "video.published", Data: map[string]any{"videoId": float64(v.ID)}}); err != nil {
+	if err := a.processEvent(context.Background(), event{ID: pendingID, Kind: "video.published", Data: eventData{VideoID: v.ID}}); err != nil {
 		t.Fatal("offline publication would be retried/dead-lettered", err)
 	}
 	t.Cleanup(func() { a.db.Delete(&ProcessedEvent{}, "id=?", pendingID) })

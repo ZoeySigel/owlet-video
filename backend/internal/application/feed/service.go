@@ -8,14 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	applicationrecommendation "github.com/ZoeySigel/owlet-video/backend/internal/application/recommendation"
-	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
-	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 	"hash/fnv"
 	"strings"
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	applicationrecommendation "github.com/ZoeySigel/owlet-video/backend/internal/application/recommendation"
+	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
+	inframetrics "github.com/ZoeySigel/owlet-video/backend/internal/infra/metrics"
 )
 
 const defaultFeedLimit = 10
@@ -209,7 +210,7 @@ func (s *Service) GetFeed(ctx context.Context, req FeedRequest) (*FeedResult, er
 	// rechecks visibility so moderation applies even to warm caches and inboxes.
 	if checker, ok := s.repo.(interface {
 		PublishedVideoIDs(context.Context, []int64) (map[int64]bool, error)
-	}); ok && err == nil && result != nil && len(result.Items) > 0 {
+	}); ok && req.Scene != domainfeed.SceneFollowing && err == nil && result != nil && len(result.Items) > 0 {
 		ids := make([]int64, 0, len(result.Items))
 		for _, item := range result.Items {
 			ids = append(ids, item.VideoID)
@@ -496,11 +497,20 @@ func (s *FollowingStrategy) listFollowingItems(ctx context.Context, viewerID int
 			return nil, err
 		}
 		items, ok, err := s.followingIndex.ListFollowingIndexPage(ctx, viewerID, authorIDs, parsedCursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return items, nil
+		// Redis may still contain an unfollowed author, miss evicted entries or
+		// end before the SQL cursor does. Only use complete, visible pages.
+		if err == nil && ok && len(items) == limit {
+			ids := make([]int64, len(items))
+			for i, item := range items {
+				ids[i] = item.VideoID
+			}
+			valid, err := s.repo.CanShowFollowing(ctx, viewerID, ids)
+			if err != nil {
+				return nil, err
+			}
+			if valid {
+				return items, nil
+			}
 		}
 	}
 	return s.repo.ListFollowingPage(ctx, viewerID, parsedCursor, limit)

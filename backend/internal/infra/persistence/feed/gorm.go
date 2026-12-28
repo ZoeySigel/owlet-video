@@ -3,12 +3,13 @@ package infrafeed
 import (
 	"context"
 	"fmt"
+
+	"gorm.io/gorm"
+
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
 	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
 	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	domainvideo "github.com/ZoeySigel/owlet-video/backend/internal/domain/video"
-
-	"gorm.io/gorm"
 )
 
 const hotScoreExpression = "COALESCE(vs.like_count, 0) * 3 + COALESCE(vs.comment_count, 0) * 5 + COALESCE(vs.favorite_count, 0) * 4"
@@ -112,14 +113,23 @@ func (r *Repository) ListHotPage(ctx context.Context, cursor *domainfeed.HotCurs
 	return feedPageItemsFromModels(models), nil
 }
 
+func (r *Repository) followingVideos(ctx context.Context, viewerID int64) *gorm.DB {
+	return r.db.WithContext(ctx).
+		Table("video AS v").
+		Joins("JOIN user_follow AS f ON f.target_user_id = v.author_id").
+		Where("f.user_id = ? AND f.status = ? AND v.status = ? AND v.published_at IS NOT NULL", viewerID, domainrelation.FollowStatusActive, domainvideo.StatusPublished)
+}
+
+func (r *Repository) CanShowFollowing(ctx context.Context, viewerID int64, ids []int64) (bool, error) {
+	var count int64
+	err := r.followingVideos(ctx, viewerID).Where("v.id IN ?", ids).Count(&count).Error
+	return count == int64(len(ids)), err
+}
+
 // ListFollowingPage 按关注关系读取关注流，作为 Redis 关注索引冷启动和缺失时的真相源兜底。
 func (r *Repository) ListFollowingPage(ctx context.Context, viewerID int64, cursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
 	var models []domainfeed.FeedPageItem
-	query := r.db.WithContext(ctx).
-		Table("video AS v").
-		Select("v.id AS video_id, v.author_id, v.published_at").
-		Joins("JOIN user_follow AS f ON f.target_user_id = v.author_id").
-		Where("f.user_id = ? AND f.status = ? AND v.status = ? AND v.published_at IS NOT NULL", viewerID, domainrelation.FollowStatusActive, domainvideo.StatusPublished)
+	query := r.followingVideos(ctx, viewerID).Select("v.id AS video_id, v.author_id, v.published_at")
 
 	if cursor != nil {
 		query = query.Where(

@@ -1,6 +1,6 @@
 [Unit]
 Description=Owlet Video API
-After=network-online.target mysql.service redis-server.service rabbitmq-server.service
+After=network-online.target mysql.service redis-server.service
 Wants=network-online.target
 
 [Service]

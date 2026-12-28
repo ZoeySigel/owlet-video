@@ -122,7 +122,7 @@ func splitInvalidationKey(videoID int64, kind string) (string, error) {
 	}
 	switch kind {
 	case "count":
-		return fmt.Sprintf("video:stat:v1:%d", videoID), nil
+		return fmt.Sprintf("video:stat:v2:%d", videoID), nil
 	case "card":
 		return fmt.Sprintf("video:card:v1:%d", videoID), nil
 	default:

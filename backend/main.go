@@ -13,17 +13,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 type App struct {
+	stopping    <-chan struct{}
 	cfg         Config
 	db          *gorm.DB
 	redis       *redis.Client
@@ -40,9 +39,19 @@ func main() {
 		}
 		return
 	}
+	mode := "api"
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
 	cfg := configFromEnv().defaults()
-	if len(cfg.JWTSecret) < 32 || cfg.MySQLDSN == "" || cfg.RabbitURL == "" {
-		log.Fatal("JWT_SECRET (32+ chars), MYSQL_DSN and RABBITMQ_URL are required")
+	if cfg.MySQLDSN == "" {
+		log.Fatal("MYSQL_DSN is required")
+	}
+	if mode == "api" && len(cfg.JWTSecret) < 32 {
+		log.Fatal("JWT_SECRET (32+ chars) is required")
+	}
+	if mode == "worker" && cfg.RabbitURL == "" {
+		log.Fatal("RABBITMQ_URL is required for worker")
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "tmp"), 0700); err != nil {
 		log.Fatal(err)
@@ -62,9 +71,10 @@ func main() {
 		_ = sqlDB.Close()
 		return
 	}
-	err = coreReady(db)
-	if err != nil {
-		log.Fatal(err)
+	if mode != "api" && mode != "worker" {
+		if err := coreReady(db); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if len(os.Args) > 1 && os.Args[1] == "grant-admin" {
 		if len(os.Args) != 3 {
@@ -90,29 +100,15 @@ func main() {
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword, DB: cfg.RedisDB, PoolSize: 8, DialTimeout: cfg.RedisTimeout, ReadTimeout: cfg.RedisTimeout, WriteTimeout: cfg.RedisTimeout, PoolTimeout: cfg.RedisTimeout, MaxRetries: -1, ContextTimeoutEnabled: true})
 	app := &App{cfg: cfg, db: db, redis: rdb}
-	if err := app.initCore(); err != nil {
-		log.Fatal(err)
-	}
-	defer app.core.mq.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	var coreDisconnected atomic.Bool
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-app.core.mq.Done():
-			log.Print("core broker disconnected; shutting down for supervisor restart")
-			coreDisconnected.Store(true)
-			stop()
-		}
-	}()
+	app.stopping = ctx.Done()
 	defer sqlDB.Close()
 	defer rdb.Close()
-	mode := "api"
-	if len(os.Args) > 1 {
-		mode = os.Args[1]
-	}
 	if mode == "api" || mode == "worker" {
+		if err := app.initCore(); err != nil {
+			log.Fatal(err)
+		}
 		if err := startProfiler(ctx, mode); err != nil {
 			log.Fatal(err)
 		}
@@ -120,14 +116,8 @@ func main() {
 	switch mode {
 	case "api":
 		server := &http.Server{Addr: cfg.Addr, Handler: app.router(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
-		go func() {
-			<-ctx.Done()
-			c, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			defer cancel()
-			_ = server.Shutdown(c)
-		}()
 		log.Printf("API listening on %s", cfg.Addr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serveHTTP(ctx, server); err != nil {
 			log.Fatal(err)
 		}
 	case "worker":
@@ -148,64 +138,28 @@ func main() {
 	default:
 		log.Fatal("mode must be api, worker, invite, or cleanup")
 	}
-	if coreDisconnected.Load() {
-		log.Fatal("core broker connection lost")
+}
+
+// Wait for in-flight handlers before main tears down Redis and MySQL. In
+// particular ListenAndServe returns as soon as Shutdown closes the listener.
+func serveHTTP(ctx context.Context, server *http.Server) error {
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+			return err
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 
 func shaHex(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
-func errorJSON(c *gin.Context, status int, code string) {
-	c.AbortWithStatusJSON(status, gin.H{"error": code})
-}
-func currentID(c *gin.Context) uint { return c.MustGet("userID").(uint) }
-
-func (a *App) router() *gin.Engine {
-	r := gin.New()
-	r.Use(gin.Recovery(), gin.Logger(), a.sameOrigin())
-	a.coreRoutes(r)
-	a.adminRoutes(r)
-	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
-	r.GET("/livez", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
-	r.GET("/healthz", a.health)
-	v := r.Group("/api/v1")
-	v.POST("/auth/register", a.rateLimit("register", 20, time.Hour), a.register)
-	v.POST("/auth/login", a.rateLimit("login", 60, time.Hour), a.login)
-	v.POST("/auth/refresh", a.refresh)
-	v.POST("/auth/logout", a.logout)
-	v.GET("/auth/me", a.auth(), a.me)
-	v.GET("/users/:id", a.userProfile)
-	v.GET("/users/:id/videos", a.userVideos)
-	v.GET("/videos", a.softAuth(), a.feed)
-	v.GET("/videos/:id", a.videoDetail)
-	v.GET("/videos/:id/comments", a.comments)
-	v.GET("/tags/:tag/videos", a.softAuth(), a.tagFeed)
-	v.GET("/users/:id/followers", a.followers)
-	v.GET("/users/:id/following", a.following)
-	auth := v.Group("")
-	auth.Use(a.auth())
-	auth.PATCH("/me", a.updateMe)
-	auth.PATCH("/auth/password", a.changePassword)
-	auth.POST("/me/avatar", a.uploadAvatar)
-	auth.POST("/covers", a.uploadCover)
-	auth.POST("/uploads", a.initUpload)
-	auth.GET("/uploads/:id", a.uploadStatus)
-	auth.PUT("/uploads/:id/chunks/:index", a.uploadChunk)
-	auth.POST("/uploads/:id/complete", a.completeUpload)
-	auth.POST("/videos", a.publishVideo)
-	auth.PUT("/videos/:id/like", a.rateLimit("like", 30, time.Minute), a.likeVideo)
-	auth.GET("/videos/:id/like", a.isLiked)
-	auth.DELETE("/videos/:id/like", a.rateLimit("like", 30, time.Minute), a.unlikeVideo)
-	auth.GET("/me/likes", a.myLikes)
-	auth.POST("/videos/:id/comments", a.rateLimit("comment", 10, time.Minute), a.createComment)
-	auth.DELETE("/comments/:id", a.rateLimit("comment", 10, time.Minute), a.deleteComment)
-	auth.PUT("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.follow)
-	auth.DELETE("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.unfollow)
-	auth.GET("/messages", a.conversations)
-	auth.GET("/messages/:peer", a.thread)
-	auth.POST("/messages/:peer", a.sendMessage)
-	auth.GET("/notifications", a.notifications)
-	auth.GET("/notifications/unread", a.unreadCount)
-	auth.PATCH("/notifications/read", a.markNotificationsRead)
-	auth.GET("/notifications/stream", a.notificationStream)
-	return r
-}

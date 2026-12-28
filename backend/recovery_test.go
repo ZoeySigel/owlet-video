@@ -114,7 +114,6 @@ func integrationApp(t *testing.T) *App {
 	if err := app.initCore(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { app.core.mq.Close() })
 	return app
 }
 func testRedis(addr string) *redis.Client {

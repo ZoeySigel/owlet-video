@@ -1,15 +1,14 @@
 package applicationinteraction
 
 import (
-	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
-	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	applicationmessage "github.com/ZoeySigel/owlet-video/backend/internal/application/message"
+	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
+	domainmessage "github.com/ZoeySigel/owlet-video/backend/internal/domain/message"
 	"strings"
 	"time"
 )
@@ -27,8 +26,6 @@ type Service struct {
 	repo             domaininteraction.Repository
 	hotScoreRecorder HotScoreRecorder
 	statCache        StatCache
-	actionStateStore ActionStateStore
-	actionPublisher  ActionEventPublisher
 	messageWriter    MessageWriter
 }
 
@@ -44,34 +41,8 @@ type StatCache interface {
 
 type Option func(*Service)
 
-type ActionStateResult struct {
-	VideoID        int64
-	ActionType     string
-	Active         bool
-	LikeCount      int
-	FavoriteCount  int
-	Delta          int
-	IdempotencyKey string
-}
-
-// ActionStateStore 保存点赞收藏的快速状态和计数。
-type ActionStateStore interface {
-	SetActionState(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string, initialStat *domaininteraction.VideoStat) (*ActionStateResult, error)
-}
-
-// ActionEventPublisher 投递点赞收藏变更事件。
-type ActionEventPublisher interface {
-	PublishActionChanged(ctx context.Context, event *ActionChangedEvent) error
-}
-
-// MessageWriter 写入互动触发的站内消息。
 type MessageWriter interface {
-	CreateFromEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string) (any, error)
-}
-
-// ActorMessageWriter 可在消息里携带触发互动的用户资料。
-type ActorMessageWriter interface {
-	CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (any, error)
+	CreateFromActorEvent(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, idempotencyKey string, actorID int64, actorNickname string, actorAvatarURL string) (*applicationmessage.CreateResult, error)
 }
 
 type ActionChangedEvent struct {
@@ -98,6 +69,7 @@ type CreateCommentResult struct {
 }
 
 type DeleteCommentResult struct {
+	VideoID      int64
 	CommentID    int64
 	Status       int
 	CommentCount int
@@ -133,14 +105,6 @@ func WithHotScoreRecorder(recorder HotScoreRecorder) Option {
 func WithStatCache(cache StatCache) Option {
 	return func(s *Service) {
 		s.statCache = cache
-	}
-}
-
-// WithAsyncActionPipeline 为点赞收藏启用 Redis 快速写和 MQ 异步落库。
-func WithAsyncActionPipeline(store ActionStateStore, publisher ActionEventPublisher) Option {
-	return func(s *Service) {
-		s.actionStateStore = store
-		s.actionPublisher = publisher
 	}
 }
 
@@ -269,6 +233,7 @@ func (s *Service) DeleteComment(ctx context.Context, commentID int64, userID int
 	s.syncCommentCount(ctx, comment.VideoID, count)
 
 	return &DeleteCommentResult{
+		VideoID:      comment.VideoID,
 		CommentID:    comment.ID,
 		Status:       comment.Status,
 		CommentCount: count,
@@ -291,54 +256,7 @@ func (s *Service) setAction(ctx context.Context, userID int64, videoID int64, ac
 	if err != nil {
 		return nil, err
 	}
-	if s.actionStateStore != nil && s.actionPublisher != nil {
-		return s.setActionAsync(ctx, userID, videoID, actionType, active, idempotencyKey)
-	}
-
-	return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
-}
-
-func (s *Service) setActionAsync(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*ActionResult, error) {
-	initialStat, err := s.repo.GetVideoStat(ctx, videoID)
-	if err != nil {
-		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
-			return nil, domaininteraction.ErrVideoNotFound
-		}
-		return nil, ErrUpdateInteractionFailed
-	}
-
-	state, err := s.actionStateStore.SetActionState(ctx, userID, videoID, actionType, active, idempotencyKey, initialStat)
-	if err != nil {
-		return nil, ErrUpdateInteractionFailed
-	}
-
-	if state.Delta != 0 {
-		event := NewActionChangedEvent(userID, videoID, actionType, active, idempotencyKey)
-		if err := s.actionPublisher.PublishActionChanged(ctx, event); err != nil {
-			return s.setActionSync(ctx, userID, videoID, actionType, active, idempotencyKey)
-		}
-		s.recordActionHotScore(ctx, state.VideoID, state.ActionType, state.Delta)
-		if state.ActionType == domaininteraction.ActionTypeLike && state.Active && state.Delta > 0 {
-			s.notifyLike(ctx, &domaininteraction.Action{
-				UserID:     userID,
-				VideoID:    state.VideoID,
-				ActionType: state.ActionType,
-				Status:     domaininteraction.ActionStatusActive,
-			})
-		}
-	}
-
-	return &ActionResult{
-		VideoID:       state.VideoID,
-		ActionType:    state.ActionType,
-		Active:        state.Active,
-		LikeCount:     state.LikeCount,
-		FavoriteCount: state.FavoriteCount,
-	}, nil
-}
-
-func (s *Service) setActionSync(ctx context.Context, userID int64, videoID int64, actionType string, active bool, idempotencyKey string) (*ActionResult, error) {
-	action, count, delta, err := s.repo.SetAction(ctx, userID, videoID, actionType, active, idempotencyKey)
+	action, stat, delta, err := s.repo.SetAction(ctx, userID, videoID, actionType, active, idempotencyKey)
 	if err != nil {
 		if errors.Is(err, domaininteraction.ErrVideoNotFound) {
 			return nil, domaininteraction.ErrVideoNotFound
@@ -351,10 +269,9 @@ func (s *Service) setActionSync(ctx context.Context, userID int64, videoID int64
 		ActionType: action.ActionType,
 		Active:     action.Active(),
 	}
-	if action.ActionType == domaininteraction.ActionTypeLike {
-		result.LikeCount = count
-	} else {
-		result.FavoriteCount = count
+	result.LikeCount, result.FavoriteCount = stat.LikeCount, stat.FavoriteCount
+	if s.statCache != nil {
+		_ = s.statCache.SetVideoStat(ctx, stat)
 	}
 	s.recordActionHotScore(ctx, action.VideoID, action.ActionType, delta)
 	if action.ActionType == domaininteraction.ActionTypeLike && action.Active() && delta > 0 {
@@ -377,7 +294,7 @@ func (s *Service) syncCommentCount(ctx context.Context, videoID int64, commentCo
 	}
 	stat, err := s.repo.GetVideoStat(ctx, videoID)
 	if err != nil {
-		stat = &domaininteraction.VideoStat{VideoID: videoID}
+		return
 	}
 	stat.CommentCount = commentCount
 	_ = s.statCache.SetVideoStat(ctx, stat)
@@ -396,18 +313,6 @@ func recordHotScore(ctx context.Context, recorder HotScoreRecorder, videoID int6
 		return
 	}
 	_ = recorder.AddHotScore(ctx, videoID, scoreDelta, time.Now())
-}
-
-func NewActionChangedEvent(userID int64, videoID int64, actionType string, active bool, idempotencyKey string) *ActionChangedEvent {
-	return &ActionChangedEvent{
-		EventID:        newEventID(),
-		UserID:         userID,
-		VideoID:        videoID,
-		ActionType:     actionType,
-		Active:         active,
-		IdempotencyKey: strings.TrimSpace(idempotencyKey),
-		OccurredAt:     time.Now().UTC(),
-	}
 }
 
 func (s *Service) notifyLike(ctx context.Context, action *domaininteraction.Action) {
@@ -436,29 +341,14 @@ func (s *Service) notifyComment(ctx context.Context, comment *domaininteraction.
 
 func (s *Service) createInteractionMessage(ctx context.Context, userID int64, messageType string, title string, content string, eventID string, actorID int64) {
 	actor, _ := s.repo.GetUserProfile(ctx, actorID)
-	if writer, ok := s.messageWriter.(ActorMessageWriter); ok {
-		actorNickname := ""
-		actorAvatarURL := ""
-		if actor != nil {
-			actorNickname = actor.Nickname
-			actorAvatarURL = actor.AvatarURL
-		}
-		_, _ = writer.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, eventID, actorID, actorNickname, actorAvatarURL)
-		return
-	}
-	actorName := fmt.Sprintf("用户 %d", actorID)
-	if actor != nil && actor.Nickname != "" {
-		actorName = actor.Nickname
-	}
-	_, _ = s.messageWriter.CreateFromEvent(ctx, userID, messageType, title, fmt.Sprintf("%s %s", actorName, content), eventID, eventID)
-}
 
-func newEventID() string {
-	content := make([]byte, 12)
-	if _, err := rand.Read(content); err == nil {
-		return hex.EncodeToString(content)
+	actorNickname := ""
+	actorAvatarURL := ""
+	if actor != nil {
+		actorNickname = actor.Nickname
+		actorAvatarURL = actor.AvatarURL
 	}
-	return fmt.Sprintf("%d", time.Now().UnixNano())
+	_, _ = s.messageWriter.CreateFromActorEvent(ctx, userID, messageType, title, content, eventID, eventID, actorID, actorNickname, actorAvatarURL)
 }
 
 // normalizeCommentLimit 统一评论分页默认值和最大值。
