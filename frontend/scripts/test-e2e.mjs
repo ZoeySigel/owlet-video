@@ -82,9 +82,33 @@ try {
   await page.locator(".dropzone input").setInputFiles(fixture);
   await page.getByPlaceholder("输入视频标题").fill(title);
   await page.locator(".publish-fields textarea").fill("Local smoke #owlet");
+  // Let the real API commit, then hide the first response from the browser.
+  // Only the retry reaches waitForResponse. Keep it on the normal network path.
+  let dropped;
+  if (process.env.E2E_DROP_PUBLISH_RESPONSE === "1") {
+    await page.route(origin + "/api/v1/videos", async route => {
+      const request = route.request();
+      if (request.method() !== "POST" || dropped) return route.continue();
+      const response = await route.fetch({ maxRedirects: 0 });
+      if (response.status() !== 201) return route.fulfill({ response });
+      dropped = { id: (await response.json()).id, body: request.postData(), key: request.headers()["idempotency-key"] };
+      await route.abort("connectionreset");
+    });
+  }
   const publication = await submit(page.locator(".publish-layout button[type=submit]"), "POST", "/videos");
   const video = await publication.json();
   assert.ok(video.id > 0);
+  if (process.env.E2E_DROP_PUBLISH_RESPONSE === "1") {
+    assert.ok(dropped?.key);
+    assert.equal(publication.status(), 200);
+    assert.equal(publication.request().headers()["idempotency-key"], dropped.key);
+    assert.equal(publication.request().postData(), dropped.body);
+    assert.equal(video.id, dropped.id);
+    assert.equal(calls.filter(([m, p]) => m === "POST" && p === "/api/v1/uploads").length, 1);
+    console.log("PASS dropped HTTP 201, replayed identical publish as HTTP 200, same video", video.id);
+  } else {
+    assert.equal(publication.status(), 201);
+  }
   assert.ok(calls.some(([m, p, s]) => m === "PUT" && p.endsWith("/chunks/0") && s === 200));
   assert.ok(calls.some(([m, p, s]) => m === "POST" && p.endsWith("/complete") && s === 200));
   await page.waitForURL(origin + "/?view=watch&id=" + video.id);

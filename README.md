@@ -26,7 +26,7 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 ## 实现特点
 
 - **结合内容与行为的推荐**：使用标题与简介的 Hash-Ngram 内容向量，结合观看兴趣、热度和新鲜度排序，同时排除近期曝光并打散作者。
-- **可恢复的视频上传**：以 5 MiB 分片上传文件，记录上传进度并校验 MD5，支持中断后继续上传。
+- **可恢复的视频上传**：以 5 MiB 分片上传文件，记录上传进度并校验 MD5，支持中断后继续上传。发布响应丢失时，浏览器用同一幂等键重试，找回已提交的视频。
 - **异步处理与可靠发布**：视频发布和 Outbox 记录在同一 MySQL 事务提交。Worker 通过 RabbitMQ 处理关注分发和向量生成。点赞与收藏成功返回时，状态和计数已在 MySQL 提交。
 - **缓存与依赖保护**：视频详情使用请求合并、重建锁和短期旧值兜底；登录、注册及互动入口提供限流，依赖调用设置超时。
 - **账号与内容管理**：管理操作检查账号角色和状态；改名、重置密码或停用账号会撤销其会话，视频下架保留媒体和互动记录，便于恢复。
@@ -182,6 +182,12 @@ export CORE_TEST_RABBITMQ_URL="$TEST_RABBITMQ_URL"
 docker compose -f compose.test.yml down
 ```
 
+只验证发布幂等时，启动上述测试依赖并设置 `CORE_TEST_MYSQL_DSN` 后，在关闭依赖前执行以下命令。测试用 8 个并发请求检查同一上传只创建一条视频及一条 Outbox 事件，另用两个不同上传争用一个键，检查回滚、冲突和再次发布。
+
+```bash
+(cd backend && go test -race -v -count=1 -run '^Test(PublicationKey|PublishIdempotency|PublishKeyRace|UploadPublication)$' .)
+```
+
 ### 浏览器端到端测试
 
 在独立的本地完整站点运行快速启动流程后，从项目根目录执行。此脚本仅接受本机地址，会消耗一个邀请码，创建账号并发布仓库内的 MP4 样片。它检查 Range 响应、H.264 实际播放、互动和刷新后的持久化。可设置 `CHROMIUM_PATH` 指向本机支持 H.264 的 Chromium。
@@ -194,6 +200,8 @@ E2E_ORIGIN=http://localhost:3000 \
   INVITE="$(docker compose exec -T api /usr/local/bin/owlet-video invite | awk 'END{print $NF}')" \
   node frontend/scripts/test-e2e.mjs
 ```
+
+要复现发布已提交但客户端未收到响应的情况，给上述命令加上环境变量 `E2E_DROP_PUBLISH_RESPONSE=1`。Playwright 等真实服务端返回 201 后中断这次响应，检查浏览器只初始化一次上传，并用同一个键和请求体重试，收到 200 和相同的视频 ID。每次运行都需要新的邀请码。
 
 ## API 概览
 
@@ -213,6 +221,20 @@ E2E_ORIGIN=http://localhost:3000 \
 完整路由与鉴权规则见 [router.go](backend/router.go)、[session.go](backend/session.go) 和 [admin.go](backend/admin.go)。
 
 `GET /livez` 检查 API 进程存活，`GET /healthz` 检查数据库与缓存状态。数据库不可用时返回 HTTP 503；Redis 不可用时返回 HTTP 200，并在响应体中标记 `status: degraded`。
+
+### 重试发布
+
+`POST /api/v1/videos` 支持可选请求头 `Idempotency-Key`。每次发布选一个新键，推荐直接用本次 `uploadId`。键按作者隔离、区分大小写，限 1 到 128 个 ASCII 字母、数字或 `._:-`，只能传一次。重试时保持账号、键、上传 ID、标题、简介和封面 ID 不变。
+
+| 响应 | 含义 |
+| --- | --- |
+| 201 | 首次创建成功 |
+| 200 | 找到同一条公开视频，返回当前数据，无需重新上传 |
+| 400 `invalid_idempotency_key` | 请求头格式不合法 |
+| 409 `idempotency_conflict` | 另一份可发布的上传占用了同一作者的键，或重试内容与当前视频不符 |
+| 404 `upload_not_found` | 无权访问、上传不可发布，或已发布但没有可重放的公开视频。无键客户端重复提交仍返回 404 |
+
+浏览器遇到网络中断、超时、成功响应无法解析或网关 502/504 时，自动重试最后的发布请求一次。仍无法确认时，可在同一页面保持草稿不变再次提交。刷新页面、切换账号或修改草稿后，请先到个人主页核对。详见[发布重试与一致性](deploy/architecture.md#发布重试与一致性)。
 
 ## 部署与运行
 
