@@ -81,7 +81,7 @@ func TestFollowMessageAndNotificationStream(t *testing.T) {
 		a.db.Exec("DELETE FROM user_follow WHERE user_id=?", viewer)
 		a.db.Exec("DELETE FROM user_relation_stat WHERE user_id IN ?", []uint{viewer, author})
 		a.db.Exec("DELETE FROM messages WHERE sender_id=?", viewer)
-		a.redis.Del(context.Background(), fmt.Sprintf("feed:following:inbox:v1:%d", viewer))
+		a.redis.Del(context.Background(), fmt.Sprintf("feed:following:inbox:v2:%d", viewer))
 	})
 	stop := make(chan struct{})
 	a.stopping = stop
