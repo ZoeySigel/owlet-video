@@ -63,6 +63,7 @@ func (a *App) router() *gin.Engine {
 	auth.GET("/me/likes", a.savedVideos("LIKE", 30))
 	auth.POST("/videos/:id/comments", a.rateLimit("comment", 10, time.Minute), a.createComment)
 	auth.DELETE("/comments/:id", a.rateLimit("comment", 10, time.Minute), a.deleteComment)
+	auth.GET("/users/:id/follow", a.followState)
 	auth.PUT("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.changeFollow(a.core.relation.Follow))
 	auth.DELETE("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.changeFollow(a.core.relation.Unfollow))
 	auth.GET("/messages", a.conversations)

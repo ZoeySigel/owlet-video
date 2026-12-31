@@ -1,43 +1,75 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type User, type Video } from "./api";
 import type { Common } from "./navigation";
 import { Avatar, Button, Empty, ErrorState, Icon, Loading, PageHeading, VideoGrid, errorMessage } from "./ui";
 import { useResource } from "./useResource";
 
-export function FollowButton({
-  id,
-  user,
-  requireUser,
-  alert,
-  onFollow,
-}: Pick<Common, "user" | "requireUser" | "alert"> & {
+type FollowProps = Pick<Common, "user" | "requireUser" | "alert"> & {
   id: number;
-  onFollow?: () => void;
-}) {
+  onChange?: (followers?: number) => void;
+};
+
+export function FollowButton(props: FollowProps) {
+  if (props.id === props.user?.id) return null;
+  // Neither a pending write nor a previous viewer's status may follow a route change.
+  return <FollowControl key={`${props.user?.id ?? "guest"}:${props.id}`} {...props} />;
+}
+
+function FollowControl({ id, user, requireUser, alert, onChange }: FollowProps) {
+  const path = `/users/${id}/follow`;
+  const status = useResource<{ following: boolean }>(user ? path : null);
+  const pending = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
-  if (id === user?.id) return null;
+  useEffect(() => () => pending.current?.abort(), []);
+
+  if (status.error) {
+    return (
+      <Button variant="secondary" title={status.error} onClick={status.reload}>
+        重试关注状态
+      </Button>
+    );
+  }
+
+  const following = status.data?.following;
+  const change = async () => {
+    if (!requireUser() || following === undefined || pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(true);
+    try {
+      const result = await api<{ following: boolean; followers: number }>(path, {
+        method: following ? "DELETE" : "PUT",
+        signal: request.signal,
+      });
+      if (request.signal.aborted) return;
+      status.setData(result);
+      onChange?.(result.followers);
+      alert(result.following ? "已关注" : "已取消关注");
+    } catch (err) {
+      if (request.signal.aborted) return;
+      // The response may have been lost after commit. Re-read before another write.
+      status.setData(null);
+      status.reload();
+      onChange?.();
+      alert(err instanceof TypeError || err instanceof SyntaxError
+        ? "未收到确认，正在重新查询关注状态。"
+        : errorMessage(err));
+    } finally {
+      pending.current = null;
+      if (!request.signal.aborted) setBusy(false);
+    }
+  };
+
+  const loading = !!user && following === undefined;
   return (
     <Button
       variant="secondary"
-      disabled={busy || done}
-      onClick={async () => {
-        if (!requireUser()) return;
-        setBusy(true);
-        try {
-          await api("/users/" + id + "/follow", { method: "PUT" });
-          setDone(true);
-          alert("已关注");
-          onFollow?.();
-        } catch (e) {
-          alert(errorMessage(e));
-        } finally {
-          setBusy(false);
-        }
-      }}
+      aria-pressed={following}
+      disabled={busy || loading}
+      onClick={change}
     >
-      <Icon name={done ? "check" : "plus"} />
-      {done ? "已关注" : busy ? "处理中…" : "关注"}
+      <Icon name={following ? "check" : "plus"} />
+      {busy ? "处理中…" : loading ? "加载中…" : following ? "取消关注" : "关注"}
     </Button>
   );
 }
@@ -115,7 +147,11 @@ export function Profile({
                 user={user}
                 alert={alert}
                 requireUser={requireUser}
-                onFollow={profile.reload}
+                onChange={(followers) => {
+                  if (followers === undefined) profile.reload();
+                  else profile.setData((old) => old && { ...old, followers });
+                  if (relation === "followers") relations.reload();
+                }}
               />
               <Button
                 variant="secondary"

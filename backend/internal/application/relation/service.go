@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -21,7 +22,6 @@ const defaultBackfillInboxMaxLen = 1000
 
 var ErrLoadRelationFailed = errors.New("failed to load relation")
 var ErrUpdateRelationFailed = errors.New("failed to update relation")
-var ErrBackfillFollowFeedFailed = errors.New("failed to backfill follow feed")
 
 // Service 编排用户关系用例：关注、取关、关注列表和粉丝列表。
 type Service struct {
@@ -148,7 +148,9 @@ func (s *Service) setFollow(ctx context.Context, userID int64, targetUserID int6
 	}
 	if active && follow.Active() {
 		if err := s.backfillFollowFeed(ctx, userID, targetUserID); err != nil {
-			return nil, ErrBackfillFollowFeedFailed
+			// SetFollow has committed. The feed can fall back to MySQL, and
+			// the notification must still be attempted if the index is down.
+			log.Printf("follow feed backfill failed after commit: %T", err)
 		}
 		s.notifyFollow(ctx, userID, targetUserID)
 	}

@@ -9,6 +9,8 @@ import (
 
 	interaction "github.com/ZoeySigel/owlet-video/backend/internal/application/interaction"
 	relation "github.com/ZoeySigel/owlet-video/backend/internal/application/relation"
+	domainaccount "github.com/ZoeySigel/owlet-video/backend/internal/domain/account"
+	domainrelation "github.com/ZoeySigel/owlet-video/backend/internal/domain/relation"
 	interactionrepo "github.com/ZoeySigel/owlet-video/backend/internal/infra/persistence/interaction"
 )
 
@@ -132,6 +134,34 @@ func (a *App) deleteComment(c *gin.Context) {
 	c.JSON(200, gin.H{"ok": true})
 }
 
+// Keep viewer-specific state out of the shared public profile and video caches.
+func (a *App) followState(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	id, ok := paramID(c, "id")
+	if !ok {
+		return
+	}
+	viewer := currentID(c)
+	if id == viewer {
+		coreError(c, domainrelation.ErrFollowSelfForbidden)
+		return
+	}
+	var state struct {
+		Following bool `json:"following"`
+	}
+	// Point lookup on (user_id, target_user_id), independent of the list limit.
+	err := a.db.WithContext(c.Request.Context()).Table("account AS target").
+		Select(`EXISTS (SELECT 1 FROM user_follow
+            WHERE user_id = ? AND target_user_id = target.id AND status = ?) AS following`, viewer, domainrelation.FollowStatusActive).
+		Where("target.id = ? AND target.status = ?", id, domainaccount.StatusNormal).
+		Take(&state).Error
+	if err != nil {
+		coreError(c, err)
+		return
+	}
+	c.JSON(200, state)
+}
+
 func (a *App) changeFollow(change func(context.Context, int64, int64, string) (*relation.FollowResult, error)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := paramID(c, "id")
@@ -143,7 +173,7 @@ func (a *App) changeFollow(change func(context.Context, int64, int64, string) (*
 			coreError(c, err)
 			return
 		}
-		c.JSON(200, gin.H{"following": out.Following})
+		c.JSON(200, gin.H{"following": out.Following, "followers": out.FollowerCount})
 	}
 }
 
