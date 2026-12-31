@@ -391,7 +391,9 @@ func TestInteractionCommentFlow(t *testing.T) {
 		t.Fatalf("unexpected comment response: %+v", created)
 	}
 
-	replayResponse := performVideoJSONRequest(router, http.MethodPost, "/api/videos/1001/comments", `{"content":"changed"}`, commenterToken, "comment-1")
+	conflict := performVideoJSONRequest(router, http.MethodPost, "/api/videos/1001/comments", `{"content":"changed"}`, commenterToken, "comment-1")
+	requireStatus(t, conflict, http.StatusConflict)
+	replayResponse := performVideoJSONRequest(router, http.MethodPost, "/api/videos/1001/comments", `{"content":"first comment"}`, commenterToken, "comment-1")
 	requireStatus(t, replayResponse, http.StatusCreated)
 	var replayed interactionCommentAPIResponse
 	decodeJSON(t, replayResponse, &replayed)
@@ -448,6 +450,31 @@ func TestInteractionValidation(t *testing.T) {
 	requireStatus(t, badList, http.StatusBadRequest)
 }
 
+// 模拟预查未命中后，另一请求抢先提交，仓储遇到唯一键冲突。
+type missedCommentLookup struct{ *memoryInteractionRepo }
+
+func (missedCommentLookup) FindCommentByUserAndIdempotencyKey(context.Context, int64, string) (*domaininteraction.Comment, int, error) {
+	return nil, 0, domaininteraction.ErrCommentNotFound
+}
+
+func TestConcurrentCommentConflict(t *testing.T) {
+	service := applicationinteraction.New(missedCommentLookup{newMemoryInteractionRepo()})
+	create := func(body string) (*applicationinteraction.CreateCommentResult, error) {
+		return service.CreateComment(t.Context(), 77, 1001, body, "shared")
+	}
+	first, err := create("original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := create("different"); err != domaininteraction.ErrCommentIdempotencyConflict {
+		t.Fatalf("unexpected conflict: %v", err)
+	}
+	replay, err := create("original")
+	if err != nil || !replay.Replayed || replay.Comment.ID != first.Comment.ID || replay.CommentCount != 1 {
+		t.Fatalf("unexpected retry: %+v %v", replay, err)
+	}
+}
+
 // TestInteractionHotScoreRecorder 覆盖真实互动变化写入热榜增量。
 func TestInteractionHotScoreRecorder(t *testing.T) {
 	repo := newMemoryInteractionRepo()
@@ -470,7 +497,7 @@ func TestInteractionHotScoreRecorder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create comment: %v", err)
 	}
-	if _, err := service.CreateComment(context.Background(), 77, 1001, "hot comment replay", "comment-1"); err != nil {
+	if _, err := service.CreateComment(context.Background(), 77, 1001, "hot comment", "comment-1"); err != nil {
 		t.Fatalf("comment replay: %v", err)
 	}
 	if _, err := service.DeleteComment(context.Background(), created.Comment.ID, 77, domainaccount.RoleUser); err != nil {

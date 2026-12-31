@@ -25,6 +25,7 @@ func coreError(c *gin.Context, err error) {
 		{401, []error{feed.ErrViewerRequired}},
 		{403, []error{interaction.ErrCommentPermissionDenied, video.ErrVideoPermissionDenied, relation.ErrFollowSelfForbidden}},
 		{404, []error{interaction.ErrVideoNotFound, interaction.ErrCommentNotFound, video.ErrVideoNotFound, relation.ErrTargetUserNotFound, relation.ErrFollowNotFound, message.ErrMessageNotFound, gorm.ErrRecordNotFound}},
+		{409, []error{interaction.ErrCommentIdempotencyConflict}},
 		{400, []error{feed.ErrInvalidCursor, feed.ErrInvalidLimit, feed.ErrUnsupportedScene, interaction.ErrIdempotencyKeyTooLong, interaction.ErrEmptyCommentContent, interaction.ErrCommentContentTooLong, relation.ErrIdempotencyKeyTooLong, message.ErrInvalidMessageID, recommendation.ErrInvalidCursor, recommendation.ErrRequestIDTooLong}},
 	} {
 		for _, cause := range group.causes {

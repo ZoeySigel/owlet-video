@@ -66,6 +66,7 @@ type ActionResult struct {
 type CreateCommentResult struct {
 	Comment      *domaininteraction.Comment
 	CommentCount int
+	Replayed     bool
 }
 
 type DeleteCommentResult struct {
@@ -137,25 +138,18 @@ func (s *Service) Unfavorite(ctx context.Context, userID int64, videoID int64, i
 
 // CreateComment 创建评论，并通过幂等键防止客户端重试生成重复评论。
 func (s *Service) CreateComment(ctx context.Context, userID int64, videoID int64, content string, idempotencyKey string) (*CreateCommentResult, error) {
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if len(idempotencyKey) > domaininteraction.MaxIdempotencyKeyLength {
-		return nil, domaininteraction.ErrIdempotencyKeyTooLong
+	comment, err := domaininteraction.NewComment(videoID, userID, content, idempotencyKey)
+	if err != nil {
+		return nil, err
 	}
-
-	if idempotencyKey != "" {
-		// 幂等键命中时返回已创建的评论，客户端重试可以拿到同一结果。
-		comment, count, err := s.repo.FindCommentByUserAndIdempotencyKey(ctx, userID, idempotencyKey)
+	if comment.IdempotencyKey != "" {
+		existing, count, err := s.repo.FindCommentByUserAndIdempotencyKey(ctx, userID, comment.IdempotencyKey)
 		if err == nil {
-			return &CreateCommentResult{Comment: comment, CommentCount: count}, nil
+			return replayComment(comment, existing, count)
 		}
 		if !errors.Is(err, domaininteraction.ErrCommentNotFound) {
 			return nil, ErrLoadInteractionFailed
 		}
-	}
-
-	comment, err := domaininteraction.NewComment(videoID, userID, content, idempotencyKey)
-	if err != nil {
-		return nil, err
 	}
 
 	created, count, delta, err := s.repo.CreateComment(ctx, comment)
@@ -165,13 +159,26 @@ func (s *Service) CreateComment(ctx context.Context, userID int64, videoID int64
 		}
 		return nil, ErrSaveInteractionFailed
 	}
+	// 并发请求可能同时查不到记录。唯一键冲突后仓储返回获胜的评论和零增量。
+	if delta == 0 {
+		return replayComment(comment, created, count)
+	}
 	s.recordHotScore(ctx, created.VideoID, delta*hotScoreCommentWeight)
 	s.syncCommentCount(ctx, created.VideoID, count)
-	if delta > 0 {
-		s.notifyComment(ctx, created)
-	}
+	s.notifyComment(ctx, created)
 
 	return &CreateCommentResult{Comment: created, CommentCount: count}, nil
+}
+
+func replayComment(request, existing *domaininteraction.Comment, count int) (*CreateCommentResult, error) {
+	if existing.UserID != request.UserID || existing.VideoID != request.VideoID ||
+		existing.IdempotencyKey != request.IdempotencyKey || existing.Content != request.Content {
+		return nil, domaininteraction.ErrCommentIdempotencyConflict
+	}
+	if existing.Status != domaininteraction.CommentStatusNormal {
+		return nil, domaininteraction.ErrCommentNotFound
+	}
+	return &CreateCommentResult{Comment: existing, CommentCount: count, Replayed: true}, nil
 }
 
 // ListComments 使用游标分页查询评论，返回下一页游标和 has_more。

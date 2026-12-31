@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, json, type Comment, type Video } from "./api";
 import type { Common, Capabilities } from "./navigation";
 import { Avatar, Button, Empty, ErrorState, Icon, Loading, date, errorMessage } from "./ui";
@@ -26,7 +26,9 @@ export function Watch({
   const likeState = useResource<{ liked: boolean }>(
     id && user ? "/videos/" + id + "/like" : null,
   );
-  const [text, setText] = useState("");
+  const [draft, setDraft] = useState({ viewer: user?.id, text: "" });
+  const text = draft.viewer === user?.id ? draft.text : "";
+  const pendingComment = useRef<{ viewer: number; video: string; body: string; key: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [deleting, setDeleting] = useState<number | null>(null);
@@ -72,6 +74,7 @@ export function Watch({
     e.preventDefault();
     if (
       !requireUser() ||
+      !user ||
       !text.trim() ||
       sending ||
       comments.loading ||
@@ -80,17 +83,33 @@ export function Watch({
       return;
     setSending(true);
     try {
-      const result = await api<Comment>("/videos/" + id + "/comments", {
+      // Keep the key after an ambiguous response. A successful submission
+      // ends the draft, even if the next comment has identical text.
+      const body = text.trim();
+      const pending = pendingComment.current;
+      if (!pending || pending.viewer !== user.id || pending.video !== id || pending.body !== body) {
+        pendingComment.current = { viewer: user.id, video: id, body, key: crypto.randomUUID() };
+      }
+      const result = await api<Comment & { commentsCount: number }>("/videos/" + id + "/comments", {
         method: "POST",
-        body: json({ body: text }),
+        headers: { "Idempotency-Key": pendingComment.current!.key },
+        body: json({ body }),
       });
-      comments.setData((old) => [...(old || []), result]);
-      video.setData((old) =>
-        old ? { ...old, commentsCount: old.commentsCount + 1 } : old,
+      pendingComment.current = null;
+      comments.setData((old) =>
+        old?.some((item) => item.id === result.id) ? old : [...(old || []), result],
       );
-      setText("");
+      video.setData((old) =>
+        old ? { ...old, commentsCount: result.commentsCount } : old,
+      );
+      setDraft({ viewer: user.id, text: "" });
     } catch (err) {
-      alert(errorMessage(err));
+      if (err instanceof Error && err.message === "comment_idempotency_conflict") {
+        pendingComment.current = null;
+        alert("提交记录与当前评论不一致，请核对内容后重新发送。");
+      } else {
+        alert(errorMessage(err));
+      }
     } finally {
       setSending(false);
     }
@@ -320,7 +339,8 @@ export function Watch({
               id="comment"
               placeholder="输入评论…"
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              disabled={sending}
+              onChange={(e) => setDraft({ viewer: user?.id, text: e.target.value })}
               maxLength={1000}
             />
             <Button

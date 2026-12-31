@@ -1,10 +1,10 @@
 package interfaceshttpinteraction
 
 import (
+	"errors"
 	applicationinteraction "github.com/ZoeySigel/owlet-video/backend/internal/application/interaction"
 	domaininteraction "github.com/ZoeySigel/owlet-video/backend/internal/domain/interaction"
 	interfaceshttpmiddleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -271,6 +271,10 @@ func writeInteractionError(c *gin.Context, err error) {
 	}
 	if errors.Is(err, domaininteraction.ErrVideoNotFound) || errors.Is(err, domaininteraction.ErrCommentNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
+		return
+	}
+	if errors.Is(err, domaininteraction.ErrCommentIdempotencyConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": domaininteraction.ErrCommentIdempotencyConflict.Error()})
 		return
 	}
 	if errors.Is(err, domaininteraction.ErrCommentPermissionDenied) {

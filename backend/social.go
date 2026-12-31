@@ -109,13 +109,20 @@ func (a *App) createComment(c *gin.Context) {
 		return
 	}
 	var result Comment
-	if err := a.db.WithContext(ctx).Preload("User").First(&result, out.Comment.ID).Error; err != nil {
+	if err := a.db.WithContext(ctx).Preload("User").
+		Where("video_id = ? AND EXISTS (SELECT 1 FROM video WHERE id=? AND status=2)", id, id).
+		First(&result, out.Comment.ID).Error; err != nil {
 		coreError(c, err)
 		return
 	}
 	a.invalidateVideo(id)
-	a.coreMentions(ctx, result)
-	c.JSON(201, result)
+	if !out.Replayed {
+		a.coreMentions(ctx, result)
+	}
+	c.JSON(201, struct {
+		Comment
+		CommentsCount int `json:"commentsCount"`
+	}{result, out.CommentCount})
 }
 
 func (a *App) deleteComment(c *gin.Context) {
