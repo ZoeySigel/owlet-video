@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
@@ -354,67 +355,62 @@ func (c *FeedCache) AddHotScore(ctx context.Context, videoID int64, scoreDelta i
 	return c.client.Expire(ctx, key, hotMinuteBucketTTL).Err()
 }
 
-// ListHotWindowPage 合并最近 60 个分钟桶，返回一小时滑动窗口内的热榜页。
-func (c *FeedCache) ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
-	items := []*domainfeed.FeedPageItem{}
-	if limit <= 0 {
-		return items, nil
-	}
-	if offset < 0 {
-		offset = 0
-	}
+// Only page one may create a ranking. Keep the ID check, optional union,
+// removal of non-positive scores, expiry and page read atomic. Even a rebuild
+// within the same minute gets a new ID, so an old offset cannot change ranks.
+var hotWindowPage = redis.NewScript(`
+local ranking, identity = KEYS[1], KEYS[2]
+local expected, candidate, ttl, first, last = unpack(ARGV)
+local id = redis.call('GET', identity)
+if not id or redis.call('EXISTS', ranking) == 0 then
+    if expected ~= '' then return false end
+    redis.call('DEL', identity)
+    redis.call('ZUNIONSTORE', ranking, #KEYS - 2, unpack(KEYS, 3))
+    redis.call('ZREMRANGEBYSCORE', ranking, '-inf', '0')
+    if redis.call('EXPIRE', ranking, ttl) == 0 then return {} end
+    id = candidate
+    redis.call('SET', identity, id, 'EX', ttl)
+elseif expected ~= '' and expected ~= id then
+    return false
+end
+local page = redis.call('ZREVRANGE', ranking, first, last, 'WITHSCORES')
+table.insert(page, 1, id)
+return page
+`)
 
-	windowEnd = windowEnd.UTC().Truncate(time.Minute)
-	windowKey := hotWindowKey(windowEnd)
-	exists, err := c.client.Exists(ctx, windowKey).Result()
-	if err != nil {
-		return nil, err
+// ListHotWindowPage returns the snapshot ID alongside the requested slice.
+func (c *FeedCache) ListHotWindowPage(ctx context.Context, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, string, error) {
+	if limit <= 0 || limit > domainfeed.MaxLimit+1 {
+		return nil, "", domainfeed.ErrInvalidLimit
 	}
-	if exists == 0 {
-		if err := c.rebuildHotWindow(ctx, windowKey, windowEnd); err != nil {
-			return nil, err
+	if cursor.Offset < 0 || (cursor.Offset == 0) != (cursor.SnapshotID == "") {
+		return nil, "", domainfeed.ErrInvalidCursor
+	}
+	key := hotWindowKey(cursor.WindowEnd)
+	keys := []string{key, key + ":id"}
+	candidate := ""
+	if cursor.SnapshotID == "" {
+		keys = append(keys, hotWindowMinuteKeys(cursor.WindowEnd)...)
+		candidate = uuid.NewString()
+	}
+	result, err := hotWindowPage.Run(ctx, c.client, keys, cursor.SnapshotID, candidate,
+		int(hotWindowCacheTTL/time.Second), cursor.Offset, cursor.Offset+(limit-1)).StringSlice()
+	if err == redis.Nil {
+		return nil, "", domainfeed.ErrCursorExpired
+	}
+	if err != nil || len(result) == 0 {
+		return nil, "", err
+	}
+	items := make([]*domainfeed.FeedPageItem, 0, len(result)/2)
+	for i := 1; i+1 < len(result); i += 2 {
+		videoID, ok := hotRankVideoID(result[i])
+		score, err := strconv.ParseFloat(result[i+1], 64)
+		if !ok || err != nil {
+			return nil, "", fmt.Errorf("invalid hot window entry")
 		}
+		items = append(items, &domainfeed.FeedPageItem{VideoID: videoID, HotScore: int(score)})
 	}
-
-	return c.listHotWindowPage(ctx, windowKey, offset, limit)
-}
-
-func (c *FeedCache) rebuildHotWindow(ctx context.Context, windowKey string, windowEnd time.Time) error {
-	if _, err := c.client.ZUnionStore(ctx, windowKey, &redis.ZStore{
-		Keys:      hotWindowMinuteKeys(windowEnd),
-		Aggregate: "SUM",
-	}).Result(); err != nil {
-		return err
-	}
-
-	pipe := c.client.Pipeline()
-	pipe.ZRemRangeByScore(ctx, windowKey, "-inf", "0")
-	pipe.Expire(ctx, windowKey, hotWindowCacheTTL)
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
-func (c *FeedCache) listHotWindowPage(ctx context.Context, windowKey string, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
-	items := []*domainfeed.FeedPageItem{}
-	values, err := c.client.ZRevRangeWithScores(ctx, windowKey, int64(offset), int64(offset+limit-1)).Result()
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range values {
-		member, ok := value.Member.(string)
-		if !ok {
-			continue
-		}
-		videoID, ok := hotRankVideoID(member)
-		if !ok {
-			continue
-		}
-		items = append(items, &domainfeed.FeedPageItem{
-			VideoID:  videoID,
-			HotScore: int(value.Score),
-		})
-	}
-	return items, nil
+	return items, result[0], nil
 }
 
 func setActionStatJSON(ctx context.Context, client redisActionStatWriter, jsonKey string, stat *domainfeed.FeedStat) error {
@@ -505,7 +501,7 @@ func hotMinuteKey(at time.Time) string {
 }
 
 func hotWindowKey(windowEnd time.Time) string {
-	return fmt.Sprintf("feed:hot:window:v1:%d", windowEnd.UTC().Truncate(time.Minute).Unix())
+	return fmt.Sprintf("feed:hot:window:v2:%d", windowEnd.UTC().Truncate(time.Minute).Unix())
 }
 
 func hotWindowMinuteKeys(windowEnd time.Time) []string {

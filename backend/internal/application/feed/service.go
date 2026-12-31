@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"strings"
 	"time"
 
@@ -70,7 +71,7 @@ type FeedCache interface {
 	SetCards(ctx context.Context, cards map[int64]*domainfeed.FeedCard, ttl time.Duration) error
 	GetStats(ctx context.Context, videoIDs []int64) (map[int64]*domainfeed.FeedStat, error)
 	SetStats(ctx context.Context, stats map[int64]*domainfeed.FeedStat, ttl time.Duration) error
-	ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error)
+	ListHotWindowPage(ctx context.Context, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, string, error)
 }
 
 type FollowingIndexCache interface {
@@ -128,6 +129,7 @@ type hotCursorPayload struct {
 	VideoID     int64  `json:"video_id"`
 	WindowEnd   string `json:"window_end,omitempty"`
 	Offset      int    `json:"offset,omitempty"`
+	SnapshotID  string `json:"snapshot_id,omitempty"`
 }
 
 // WithStrategy 注册一个额外 Feed 策略。
@@ -337,13 +339,19 @@ func (s *HotStrategy) List(ctx context.Context, req FeedRequest) (*FeedResult, e
 	limit := normalizeLimit(req.Limit)
 
 	var page *FeedPage
-	if s.cache != nil && (parsedCursor == nil || !parsedCursor.WindowEnd.IsZero()) {
+	switch {
+	case parsedCursor != nil && !parsedCursor.WindowEnd.IsZero():
+		if s.cache == nil {
+			return nil, domainfeed.ErrCursorExpired
+		}
 		page, err = s.listPageFromHotWindow(ctx, parsedCursor, limit)
+	case parsedCursor == nil && s.cache != nil:
 		// Only the first page may fall back; cursors retain their ranking source.
-		if parsedCursor == nil && (err != nil || len(page.Items) == 0) {
+		page, err = s.listPageFromHotWindow(ctx, nil, limit)
+		if err != nil || len(page.Items) == 0 {
 			page, err = s.listPageFromRepo(ctx, nil, limit)
 		}
-	} else {
+	default:
 		page, err = s.listPageFromRepo(ctx, parsedCursor, limit)
 	}
 	if err != nil {
@@ -363,14 +371,15 @@ func (s *HotStrategy) List(ctx context.Context, req FeedRequest) (*FeedResult, e
 }
 
 func (s *HotStrategy) listPageFromHotWindow(ctx context.Context, parsedCursor *domainfeed.HotCursor, limit int) (*FeedPage, error) {
-	windowEnd := time.Now().UTC().Truncate(time.Minute)
-	offset := 0
-	if parsedCursor != nil && !parsedCursor.WindowEnd.IsZero() {
-		windowEnd = parsedCursor.WindowEnd.UTC().Truncate(time.Minute)
-		offset = parsedCursor.Offset
+	cursor := domainfeed.HotCursor{WindowEnd: time.Now().UTC().Truncate(time.Minute)}
+	if parsedCursor != nil {
+		cursor = *parsedCursor
 	}
 
-	items, err := s.cache.ListHotWindowPage(ctx, windowEnd, offset, limit+1)
+	items, snapshotID, err := s.cache.ListHotWindowPage(ctx, cursor, limit+1)
+	if errors.Is(err, domainfeed.ErrCursorExpired) {
+		return nil, domainfeed.ErrCursorExpired
+	}
 	if err != nil {
 		return nil, ErrLoadFeedFailed
 	}
@@ -382,10 +391,9 @@ func (s *HotStrategy) listPageFromHotWindow(ctx context.Context, parsedCursor *d
 
 	nextCursor := ""
 	if len(items) > 0 {
-		nextCursor = encodeHotWindowCursor(&domainfeed.HotCursor{
-			WindowEnd: windowEnd,
-			Offset:    offset + len(items),
-		})
+		cursor.Offset += len(items)
+		cursor.SnapshotID = snapshotID
+		nextCursor = encodeHotWindowCursor(&cursor)
 	}
 
 	return &FeedPage{
@@ -846,12 +854,18 @@ func parseHotCursor(raw string) (*domainfeed.HotCursor, error) {
 
 	if strings.TrimSpace(payload.WindowEnd) != "" {
 		windowEnd, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.WindowEnd))
-		if err != nil || payload.Offset < 0 {
+		if err != nil || windowEnd.IsZero() || !windowEnd.Equal(windowEnd.Truncate(time.Minute)) ||
+			payload.Offset <= 0 || payload.Offset > math.MaxInt-domainfeed.MaxLimit {
 			return nil, domainfeed.ErrInvalidCursor
 		}
+		// A pre-upgrade cursor cannot identify which snapshot it read.
+		if payload.SnapshotID == "" {
+			return nil, domainfeed.ErrCursorExpired
+		}
 		return &domainfeed.HotCursor{
-			WindowEnd: windowEnd,
-			Offset:    payload.Offset,
+			WindowEnd:  windowEnd,
+			SnapshotID: payload.SnapshotID,
+			Offset:     payload.Offset,
 		}, nil
 	}
 
@@ -885,13 +899,14 @@ func encodeTimelineCursor(cursor *domainfeed.TimelineCursor) string {
 
 // encodeHotWindowCursor 把热榜滑动窗口位置编码成 URL 安全的游标字符串。
 func encodeHotWindowCursor(cursor *domainfeed.HotCursor) string {
-	if cursor == nil || cursor.WindowEnd.IsZero() || cursor.Offset < 0 {
+	if cursor == nil || cursor.WindowEnd.IsZero() || cursor.Offset <= 0 || cursor.SnapshotID == "" {
 		return ""
 	}
 
 	content, err := json.Marshal(hotCursorPayload{
-		WindowEnd: cursor.WindowEnd.UTC().Format(time.RFC3339Nano),
-		Offset:    cursor.Offset,
+		WindowEnd:  cursor.WindowEnd.UTC().Format(time.RFC3339Nano),
+		SnapshotID: cursor.SnapshotID,
+		Offset:     cursor.Offset,
 	})
 	if err != nil {
 		return ""
