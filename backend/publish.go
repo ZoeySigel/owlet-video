@@ -50,6 +50,8 @@ func (a *App) publishVideo(c *gin.Context) {
 		errorJSON(c, 409, err.Error())
 	case errors.Is(err, errMissingCover):
 		errorJSON(c, 400, err.Error())
+	case errors.Is(err, errUploadExpired):
+		errorJSON(c, 410, err.Error())
 	case errors.Is(err, errMediaStorage):
 		errorJSON(c, 500, err.Error())
 	case err != nil:
@@ -88,7 +90,7 @@ func videoTags(v Video) []VideoTag {
 func (a *App) publishUpload(ctx context.Context, id, coverID string, v *Video) error {
 	var files []mediaLink
 	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		u, err := lockUpload(tx, id, v.UserID)
+		u, err := lockPublishUpload(tx, id, v.UserID)
 		if err != nil {
 			return err
 		}
