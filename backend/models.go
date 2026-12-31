@@ -80,9 +80,9 @@ type VideoTag struct {
 	Tag     string `gorm:"size:60;uniqueIndex:idx_video_tag;index;not null"`
 }
 type Message struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	SenderID    uint      `gorm:"index;not null" json:"senderId"`
-	RecipientID uint      `gorm:"index;not null" json:"recipientId"`
+	ID          uint      `gorm:"primaryKey;index:idx_messages_thread,priority:3" json:"id"`
+	SenderID    uint      `gorm:"index;not null;index:idx_messages_thread,priority:1" json:"senderId"`
+	RecipientID uint      `gorm:"index;not null;index:idx_messages_thread,priority:2" json:"recipientId"`
 	Body        string    `gorm:"size:2000;not null" json:"body"`
 	CreatedAt   time.Time `gorm:"index" json:"createdAt"`
 }

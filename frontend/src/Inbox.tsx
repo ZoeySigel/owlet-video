@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, json, type Message, type Notice, type User } from "./api";
 import type { Common } from "./navigation";
 import type { ProfileData } from "./Profile";
@@ -34,6 +34,8 @@ export function useUnreadCount(userID?: number) {
   return { noticeCount: unread && unread.owner === userID ? unread.count : 0, refreshNotices };
 }
 
+type MessagePage = { items: Message[]; nextCursor: string };
+
 export function Messages({ peer, navigate, user, alert }: Common & { peer?: string }) {
   const contacts = useResource<User[]>(user ? "/messages" : null);
   const following = useResource<User[]>(
@@ -42,15 +44,52 @@ export function Messages({ peer, navigate, user, alert }: Common & { peer?: stri
   const peerUser = useResource<ProfileData>(
     user && peer ? "/users/" + peer : null,
   );
-  const thread = useResource<Message[]>(
-    user && peer ? "/messages/" + peer : null,
-  );
+  const historyPath = user && peer ? `/messages/${peer}/history` : null;
+  const thread = useResource<MessagePage>(historyPath);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const end = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    end.current?.scrollIntoView({ block: "nearest" });
-  }, [thread.data]);
+  const [sent, setSent] = useState<Message[]>([]);
+  const [older, setOlder] = useState<"idle" | "loading" | "failed">("idle");
+  const pending = useRef<AbortController | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const distance = useRef<number | null>(null);
+  const history = thread.data?.items ?? [];
+  const cursor = thread.data?.nextCursor;
+
+  // App keys this component by both viewer and peer.
+  useEffect(() => () => pending.current?.abort(), []);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || !thread.data) return;
+    el.scrollTop = el.scrollHeight - (distance.current ?? 0);
+    distance.current = null;
+  }, [thread.data, sent]);
+
+  const loadOlder = async () => {
+    if (!historyPath || !cursor || pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setOlder("loading");
+    try {
+      const page = await api<MessagePage>(
+        historyPath + "?before=" + encodeURIComponent(cursor),
+        { signal: request.signal },
+      );
+      if (request.signal.aborted) return;
+      // Measure after the read so scrolling or sending while waiting is safe.
+      const el = list.current;
+      if (el) distance.current = el.scrollHeight - el.scrollTop;
+      thread.setData((old) => old && ({
+        items: [...page.items, ...old.items],
+        nextCursor: page.nextCursor,
+      }));
+      setOlder("idle");
+    } catch {
+      if (!request.signal.aborted) setOlder("failed");
+    } finally {
+      pending.current = null;
+    }
+  };
   if (!user) return <LoginRequired navigate={navigate} />;
   const seen = new Set<number>();
   const people = [
@@ -71,7 +110,8 @@ export function Messages({ peer, navigate, user, alert }: Common & { peer?: stri
         method: "POST",
         body: json({ body: text }),
       });
-      thread.setData((old) => [...(old || []), m]);
+      distance.current = null;
+      setSent((old) => [...old, m]);
       setText("");
     } catch (err) {
       alert(errorMessage(err));
@@ -139,16 +179,29 @@ export function Messages({ peer, navigate, user, alert }: Common & { peer?: stri
                 "私信会话"
               : "选择联系人"}
           </div>
-          <div className="thread-list">
+          <div className="thread-list" ref={list}>
+            {cursor && (
+              <Button
+                variant="ghost"
+                className="thread-older"
+                onClick={loadOlder}
+                disabled={older === "loading"}
+              >
+                {older === "failed" ? "加载失败，点击重试" :
+                  older === "loading" ? "加载中…" : "加载更早消息"}
+              </Button>
+            )}
             {peer ? (
               thread.loading ? (
                 <Loading />
               ) : thread.error ? (
                 <ErrorState message={thread.error} retry={thread.reload} />
-              ) : thread.data?.length ? (
-                thread.data.map((m) => (
+              ) : history.length || sent.length ? (
+                // History only prepends and local sends only append. Positions
+                // relative to their boundary stay unique even for BIGINT IDs.
+                [...history, ...sent].map((m, i) => (
                   <div
-                    key={m.id}
+                    key={i - history.length}
                     className={
                       "bubble " + (m.senderId === user.id ? "mine" : "")
                     }
@@ -171,7 +224,6 @@ export function Messages({ peer, navigate, user, alert }: Common & { peer?: stri
                 <span>选择联系人查看对话。</span>
               </div>
             )}
-            <div ref={end} />
           </div>
           <form onSubmit={send}>
             <label className="sr-only" htmlFor="message">
