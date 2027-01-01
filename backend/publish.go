@@ -12,17 +12,32 @@ import (
 	"time"
 	"unicode/utf8"
 
+	domainvideo "github.com/ZoeySigel/owlet-video/backend/internal/domain/video"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 var (
-	tagPattern       = regexp.MustCompile(`#[\p{L}\p{N}_]{1,60}`)
-	errMissingCover  = errors.New("cover_not_found")
-	errMissingUpload = errors.New("upload_missing")
-	errMediaStorage  = errors.New("storage_error")
+	publishKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9._:-]+$`)
+	tagPattern        = regexp.MustCompile(`#[\p{L}\p{N}_]{1,60}`)
+	errMissingCover   = errors.New("cover_not_found")
+	errMissingUpload  = errors.New("upload_missing")
+	errMediaStorage   = errors.New("storage_error")
 )
+
+// Preserve case-sensitive keys even on case-insensitive MySQL collations.
+// NULL keeps unkeyed clients out of the (author_id, idempotency_key) constraint.
+func publicationKey(values []string) (*string, bool) {
+	if len(values) == 0 {
+		return nil, true
+	}
+	if len(values) != 1 || len(values[0]) > domainvideo.MaxIdempotencyKeyLength || !publishKeyPattern.MatchString(values[0]) {
+		return nil, false
+	}
+	key := "upload:v1:" + shaHex(values[0])
+	return &key, true
+}
 
 func (a *App) publishVideo(c *gin.Context) {
 	var body struct{ UploadID, Title, Description, CoverID string }
@@ -39,13 +54,20 @@ func (a *App) publishVideo(c *gin.Context) {
 		errorJSON(c, 400, "invalid_cover")
 		return
 	}
+	key, ok := publicationKey(c.Request.Header.Values("Idempotency-Key"))
+	if !ok {
+		errorJSON(c, 400, "invalid_idempotency_key")
+		return
+	}
 	v := Video{UserID: currentID(c), Title: strings.TrimSpace(body.Title), Description: body.Description}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
 	defer cancel()
-	err := a.publishUpload(ctx, body.UploadID, body.CoverID, &v)
+	created, err := a.publishUpload(ctx, body.UploadID, body.CoverID, key, &v)
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		errorJSON(c, 404, "upload_not_found")
+	case errors.Is(err, domainvideo.ErrDuplicateIdempotencyKey):
+		errorJSON(c, 409, "idempotency_conflict")
 	case errors.Is(err, errMissingUpload):
 		errorJSON(c, 409, err.Error())
 	case errors.Is(err, errMissingCover):
@@ -56,7 +78,11 @@ func (a *App) publishVideo(c *gin.Context) {
 		errorJSON(c, 500, "publish_failed")
 	default:
 		a.hydrateVideo(&v)
-		c.JSON(201, v)
+		status := http.StatusOK
+		if created {
+			status = http.StatusCreated
+		}
+		c.JSON(status, v)
 	}
 }
 
@@ -82,18 +108,45 @@ func videoTags(v Video) []VideoTag {
 	return tags
 }
 
+// Only replay a visible publication matching this upload and its current
+// metadata. A moderator's edit must never be overwritten by a stale request.
+func replayPublication(tx *gorm.DB, key string, v *Video) error {
+	var saved Video
+	err := tx.Table("video AS src").Select("v.*").
+		Joins("JOIN videos AS v ON v.id = src.id").
+		Where("src.author_id = ? AND src.idempotency_key = ?", v.UserID, key).
+		Take(&saved).Error
+	if err != nil {
+		return err
+	}
+	if saved.FilePath != v.FilePath || saved.Title != v.Title || saved.Description != v.Description || saved.CoverPath != v.CoverPath {
+		return domainvideo.ErrDuplicateIdempotencyKey
+	}
+	*v = saved
+	return nil
+}
+
 // The upload row is also the publication lock, shared by cleanup and completion.
 // Do the database writes before linking files so a failed outbox insert never
 // consumes the cover or video. The sources stay intact until COMMIT succeeds.
-func (a *App) publishUpload(ctx context.Context, id, coverID string, v *Video) error {
+func (a *App) publishUpload(ctx context.Context, id, coverID string, key *string, v *Video) (bool, error) {
 	var files []mediaLink
 	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		u, err := lockUpload(tx, id, v.UserID)
 		if err != nil {
 			return err
 		}
-		if !u.Completed || u.Published {
+		if !u.Completed || (u.Published && key == nil) {
 			return gorm.ErrRecordNotFound
+		}
+		v.FilePath = "videos/" + u.ID + ".mp4"
+		if coverID != "" {
+			v.CoverPath = "covers/" + coverID
+		}
+		// The previous owner of this lock may already have committed and
+		// removed both sources. Replay before touching the filesystem.
+		if u.Published {
+			return replayPublication(tx, *key, v)
 		}
 		info, err := pendingFile(a.cfg.DataDir, u.StoredPath)
 		if err != nil || info.Size() != u.Size {
@@ -102,17 +155,15 @@ func (a *App) publishUpload(ctx context.Context, id, coverID string, v *Video) e
 		root := a.cfg.DataDir
 		v.Size = u.Size
 		v.PublishedAt = time.Now()
-		v.FilePath = "videos/" + u.ID + ".mp4"
 		files = []mediaLink{{u.StoredPath, filepath.Join(root, "media", filepath.FromSlash(v.FilePath))}}
 		if coverID != "" {
 			src := filepath.Join(root, coverDir(v.UserID), coverID)
 			if info, err := os.Lstat(src); err != nil || !info.Mode().IsRegular() {
 				return errMissingCover
 			}
-			v.CoverPath = "covers/" + coverID
 			files = append(files, mediaLink{src, filepath.Join(root, "media", filepath.FromSlash(v.CoverPath))})
 		}
-		if err := a.createCoreVideo(tx, v); err != nil {
+		if err := a.createCoreVideo(tx, v, key); err != nil {
 			return err
 		}
 		if tags := videoTags(*v); len(tags) > 0 {
@@ -129,14 +180,14 @@ func (a *App) publishUpload(ctx context.Context, id, coverID string, v *Video) e
 		return linkMedia(files)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, f := range files {
 		if err := os.Remove(f.source); err != nil && !os.IsNotExist(err) {
 			log.Printf("cleanup published upload %s: %v", id, err)
 		}
 	}
-	return nil
+	return len(files) != 0, nil
 }
 
 type mediaLink struct{ source, destination string }

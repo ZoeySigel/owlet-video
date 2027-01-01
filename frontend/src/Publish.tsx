@@ -10,7 +10,7 @@ import {
   errorMessage,
 } from "./ui";
 import type { User } from "./api";
-import { MAX_VIDEO_BYTES, publishVideo } from "./publishVideo";
+import { MAX_VIDEO_BYTES, publishVideo, type PublishRetry } from "./publishVideo";
 
 export default function Publish({
   user,
@@ -32,6 +32,7 @@ export default function Publish({
   const [phase, setPhase] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const retry = useRef<PublishRetry>({});
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
   const publish = async (e: React.FormEvent) => {
@@ -53,6 +54,7 @@ export default function Publish({
           setPhase(phase);
           setProgress(percent);
         },
+        retry.current,
       );
       if (controller.signal.aborted) return;
       setProgress(100);
@@ -61,7 +63,11 @@ export default function Publish({
     } catch (err) {
       if (controller.signal.aborted) return;
       setError(errorMessage(err));
-      setPhase("上传中断，重新提交可续传");
+      if (err instanceof Error && err.message === "idempotency_conflict") {
+        setPhase("请核对已发布的视频");
+      } else {
+        setPhase(retry.current.pending ? "发布结果待确认" : "上传中断，重新提交可续传");
+      }
     } finally {
       active.current = null;
       if (!controller.signal.aborted) setBusy(false);

@@ -234,6 +234,8 @@ export function errorMessage(error: unknown) {
     invalid_comment: "评论内容为空或过长，请修改后重试。",
     invalid_message: "消息内容为空或过长，请修改后重试。",
     rate_limited: "操作过于频繁，请稍后重试。",
+    publish_unconfirmed: "暂时无法确认发布结果。请保持当前内容不变，重新提交以确认，或到个人主页查看。",
+    idempotency_conflict: "该上传已用于其他发布请求，请到个人主页核对。",
     already_published: "此视频已发布，请在个人主页查看。",
     upload_expired: "上传已过期，请重新提交。",
     invalid_image: "请选择不超过 10 MB 的 JPG、PNG 或 WebP 图片。",
