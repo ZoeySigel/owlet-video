@@ -2,10 +2,10 @@ package test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"testing"
-	"time"
 
 	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
 	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
@@ -13,8 +13,8 @@ import (
 
 type unavailableHotWindowCache struct{ *memoryFeedCache }
 
-func (c unavailableHotWindowCache) ListHotWindowPage(context.Context, time.Time, int, int) ([]*domainfeed.FeedPageItem, error) {
-	return nil, errors.New("redis unavailable")
+func (c unavailableHotWindowCache) ListHotWindowPage(context.Context, domainfeed.HotCursor, int) ([]*domainfeed.FeedPageItem, string, error) {
+	return nil, "", errors.New("redis unavailable")
 }
 
 func TestHotFeedFallback(t *testing.T) {
@@ -82,5 +82,32 @@ func TestHotFeedExhaustedWindowDoesNotRestart(t *testing.T) {
 	decodeJSON(t, response, &second)
 	if len(second.Items) != 0 || second.HasMore || second.NextCursor != "" || repo.HotCalls() != 0 {
 		t.Fatalf("exhausted window restarted ranking: %+v", second)
+	}
+}
+
+func TestHotWindowCursorErrorsNeverSwitchToSQL(t *testing.T) {
+	const legacy = `{"window_end":"2026-01-01T10:00:00Z","offset":20}`
+	const current = `{"window_end":"2026-01-01T10:00:00Z","offset":20,"snapshot_id":"snapshot"}`
+	for _, tc := range []struct {
+		name, payload string
+		cache         applicationfeed.FeedCache
+		status        int
+	}{
+		{"legacy", legacy, newMemoryFeedCache(), http.StatusGone},
+		{"cache disabled", current, nil, http.StatusGone},
+		{"temporary outage", current, unavailableHotWindowCache{newMemoryFeedCache()}, http.StatusInternalServerError},
+		{"zero offset", `{"window_end":"2026-01-01T10:00:00Z","offset":0}`, newMemoryFeedCache(), http.StatusBadRequest},
+		{"overflow", `{"window_end":"2026-01-01T10:00:00Z","offset":9223372036854775807}`, newMemoryFeedCache(), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newMemoryFeedRepo(seedHotFeedItems())
+			router := newFeedRouterWithService(applicationfeed.New(repo, applicationfeed.WithFeedCache(tc.cache)))
+			cursor := base64.RawURLEncoding.EncodeToString([]byte(tc.payload))
+			response := performJSONRequest(router, http.MethodGet, "/api/feed-items?scene=hot&cursor="+cursor, "", "")
+			requireStatus(t, response, tc.status)
+			if repo.HotCalls() != 0 {
+				t.Fatal("window cursor reached SQL ranking")
+			}
+		})
 	}
 }

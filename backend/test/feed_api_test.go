@@ -272,22 +272,20 @@ func (c *memoryFeedCache) SetHotWindowItems(items []*domainfeed.FeedPageItem) {
 	c.hotItems = cloneFeedPageItems(items)
 }
 
-func (c *memoryFeedCache) ListHotWindowPage(ctx context.Context, windowEnd time.Time, offset int, limit int) ([]*domainfeed.FeedPageItem, error) {
+func (c *memoryFeedCache) ListHotWindowPage(ctx context.Context, cursor domainfeed.HotCursor, limit int) ([]*domainfeed.FeedPageItem, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	items := cloneFeedPageItems(c.hotItems)
-	if offset < 0 {
-		offset = 0
-	}
+	offset := cursor.Offset
 	if offset >= len(items) || limit <= 0 {
-		return []*domainfeed.FeedPageItem{}, nil
+		return []*domainfeed.FeedPageItem{}, "snapshot", nil
 	}
 	end := offset + limit
 	if end > len(items) {
 		end = len(items)
 	}
-	return items[offset:end], nil
+	return items[offset:end], "snapshot", nil
 }
 
 func (c *memoryFeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, authorIDs []int64, cursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, bool, error) {

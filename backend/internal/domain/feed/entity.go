@@ -89,6 +89,7 @@ type HotCursor struct {
 	PublishedAt time.Time
 	VideoID     int64
 	WindowEnd   time.Time
+	SnapshotID  string
 	Offset      int
 }
 

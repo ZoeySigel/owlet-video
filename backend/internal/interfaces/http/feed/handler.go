@@ -1,15 +1,16 @@
 package interfaceshttpfeed
 
 import (
-	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
-	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
-	interfaceshttpmiddleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	applicationfeed "github.com/ZoeySigel/owlet-video/backend/internal/application/feed"
+	domainfeed "github.com/ZoeySigel/owlet-video/backend/internal/domain/feed"
+	interfaceshttpmiddleware "github.com/ZoeySigel/owlet-video/backend/internal/interfaces/http/middleware"
 )
 
 type Handler struct {
@@ -147,6 +148,10 @@ func feedItemsResponseFromResult(result *applicationfeed.FeedResult) feedItemsRe
 
 // writeFeedError 统一 Feed 接口错误响应。
 func writeFeedError(c *gin.Context, err error) {
+	if errors.Is(err, domainfeed.ErrCursorExpired) {
+		c.JSON(http.StatusGone, gin.H{"error": domainfeed.ErrCursorExpired.Error()})
+		return
+	}
 	if errors.Is(err, domainfeed.ErrViewerRequired) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
