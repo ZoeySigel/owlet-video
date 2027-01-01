@@ -15,7 +15,7 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 | 内容发现 | 为你推荐、时间线、热门、关注四种 Feed，支持话题浏览和游标分页 |
 | 视频发布 | MP4 分片上传、断点续传、MD5 校验、自定义封面和话题标签 |
 | 视频播放 | 独立播放页、横竖视频适配、链接分享、观看行为与播放质量上报 |
-| 社区互动 | 点赞、收藏、评论、删除本人评论、关注用户及查看喜欢与收藏的视频 |
+| 社区互动 | 点赞、收藏、评论、删除本人评论、关注与取消关注、查看喜欢与收藏的视频 |
 | 用户主页 | 作品列表、个人简介、粉丝、关注与获赞统计 |
 | 消息通知 | 用户私信、互动通知、未读计数、批量已读和 SSE 通知更新 |
 | 账号管理 | 一次性邀请码注册、登录与会话刷新、头像与资料编辑、密码修改 |
@@ -190,6 +190,13 @@ docker compose -f compose.test.yml down
 
 ### 浏览器端到端测试
 
+关注与取关测试使用下方的 Playwright 和 `NODE_PATH`，以及测试环境的 `TEST_MYSQL_DSN` 和 `TEST_REDIS_ADDR`。测试会在本机启动 HTTP 服务，创建临时用户和视频记录，覆盖主页与播放页切换、登录账号变化和写入后响应丢失。无需邀请码。
+
+```bash
+(cd frontend && npm run build)
+(cd backend && OWLET_FOLLOW_BROWSER=1 go test -race -count=1 -run '^TestFollow' .)
+```
+
 在独立的本地完整站点运行快速启动流程后，从项目根目录执行。此脚本仅接受本机地址，会消耗一个邀请码，创建账号并发布仓库内的 MP4 样片。它检查 Range 响应、H.264 实际播放、互动和刷新后的持久化。可设置 `CHROMIUM_PATH` 指向本机支持 H.264 的 Chromium。
 
 ```bash
@@ -205,12 +212,14 @@ E2E_ORIGIN=http://localhost:3000 \
 
 ## API 概览
 
+登录后，`GET /api/v1/users/:id/follow` 返回当前账号是否已关注目标用户（`following`）。状态不进入公开缓存。对同一路径使用 `PUT` 关注、`DELETE` 取关，返回事务提交后的状态和目标用户粉丝数（`followers`）。同方向重复请求不会重复增减计数。Redis 回填失败时仍以 MySQL 的提交结果为准。
+
 业务接口使用 `/api/v1` 前缀，以下路径均相对于此前缀：
 
 | 模块 | 代表接口 |
 | --- | --- |
 | 账号与会话 | `POST /auth/register`、`POST /auth/login`、`POST /auth/refresh`、`POST /auth/logout`、`GET /auth/me` |
-| 资料与主页 | `PATCH /me`、`POST /me/avatar`、`GET /users/:id`、`GET /users/:id/videos` |
+| 资料与主页 | `PATCH /me`、`POST /me/avatar`、`GET /users/:id`、`GET /users/:id/videos`、`GET /users/:id/follow` |
 | 内容发现 | `GET /videos`、`GET /feed-items`、`POST /feed-queries`、`GET /tags/:tag/videos` |
 | 上传与发布 | `POST /uploads`、`PUT /uploads/:id/chunks/:index`、`POST /uploads/:id/complete`、`POST /videos` |
 | 互动与关系 | `PUT/DELETE /videos/:id/like`、`GET/POST /videos/:id/comments`、`PUT/DELETE /users/:id/follow` |

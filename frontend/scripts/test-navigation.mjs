@@ -40,6 +40,23 @@ test("private resources and following feed are never cached", async () => {
   }
   assert.equal(requests, 16);
 });
+test("follow status is private and pinned to the current viewer on every read", async () => {
+  const path = "/users/71/follow";
+  const viewers = [];
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, "/api/v1" + path);
+    assert.equal(init.credentials, "same-origin");
+    const viewer = init.headers.get("X-Owlet-Viewer");
+    viewers.push(viewer);
+    return response({ following: viewer === "42" });
+  };
+  for (const id of [42, 43, 42]) {
+    bindViewer(id);
+    assert.deepEqual(await readResource(path), { following: id === 42 });
+    assert.equal(cachedPublic(path), null);
+  }
+  assert.deepEqual(viewers, ["42", "43", "42"]);
+});
 test("mutations invalidate cached content and fence older in-flight reads", async () => {
   let release;
   globalThis.fetch = (path, options) => options.method === "PUT"
