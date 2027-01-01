@@ -54,7 +54,10 @@ func prepareCoreSchema(db *gorm.DB) error {
 	if err := migration.AutoMigrate(db); err != nil {
 		return err
 	}
-	return db.AutoMigrate(&CoreMigration{}, &Invite{}, &Session{}, &Upload{}, &VideoTag{}, &Message{}, &Outbox{}, &ProcessedEvent{})
+	if err := db.AutoMigrate(&CoreMigration{}, &Invite{}, &Session{}, &Upload{}, &VideoTag{}, &Message{}, &Outbox{}, &ProcessedEvent{}); err != nil {
+		return err
+	}
+	return initObjectSchema(db)
 }
 
 func installCoreViews(db *gorm.DB) error {

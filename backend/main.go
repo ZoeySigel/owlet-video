@@ -22,13 +22,15 @@ import (
 )
 
 type App struct {
-	stopping    <-chan struct{}
-	cfg         Config
-	db          *gorm.DB
-	redis       *redis.Client
-	runtimeOnce sync.Once
-	runtime     *appRuntime
-	core        *coreServices
+	stopping         <-chan struct{}
+	cfg              Config
+	db               *gorm.DB
+	redis            *redis.Client
+	runtimeOnce      sync.Once
+	runtime          *appRuntime
+	core             *coreServices
+	objects          *objectStorage
+	hasObjectUploads bool
 }
 
 func main() {
@@ -76,6 +78,13 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	objects, err := newObjectStorage(cfg.ObjectStorage)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(os.Args) > 1 && runObjectStorageCommand(mode, os.Args[2:], db, cfg, objects) {
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "grant-admin" {
 		if len(os.Args) != 3 {
 			log.Fatal("usage: owlet-video grant-admin USERNAME")
@@ -99,7 +108,7 @@ func main() {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword, DB: cfg.RedisDB, PoolSize: 8, DialTimeout: cfg.RedisTimeout, ReadTimeout: cfg.RedisTimeout, WriteTimeout: cfg.RedisTimeout, PoolTimeout: cfg.RedisTimeout, MaxRetries: -1, ContextTimeoutEnabled: true})
-	app := &App{cfg: cfg, db: db, redis: rdb}
+	app := &App{cfg: cfg, db: db, redis: rdb, objects: objects}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	app.stopping = ctx.Done()
@@ -134,6 +143,11 @@ func main() {
 	case "cleanup":
 		if err := app.cleanupUploads(); err != nil {
 			log.Fatal(err)
+		}
+		if app.objects != nil {
+			if err := app.cleanupObjectUploads(ctx); err != nil {
+				log.Fatal(err)
+			}
 		}
 	default:
 		log.Fatal("mode must be api, worker, invite, or cleanup")

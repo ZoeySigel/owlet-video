@@ -5,7 +5,7 @@ import { uploadChunk, uploadProgress } from "./upload";
 const CHUNK = 5 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 
-type Draft = { file: File; title: string; description: string; cover: File | null };
+type Draft = { viewerId?: number; file: File; title: string; description: string; cover: File | null };
 type Progress = (phase: string, percent: number) => void;
 type Status = { uploaded: number[]; completed: boolean; published: boolean };
 
@@ -61,7 +61,7 @@ async function sendMissing(
 // The API finds an unexpired session by owner, digest, size and chunk count.
 // Init may return a partially uploaded or already assembled file.
 async function preparePublication(
-  { file, title, description, cover }: Draft, signal: AbortSignal, report: Progress,
+  { file, title, description, cover, viewerId }: Draft, signal: AbortSignal, report: Progress,
 ) {
   function deadline(ms = 30000) {
     signal.throwIfAborted();
@@ -71,18 +71,59 @@ async function preparePublication(
   report("正在校验视频", 0);
   const md5 = await hashFile(file, signal, report);
   report("正在准备上传", 15);
-  const { id } = await api<{ id: string }>("/uploads", {
-    method: "POST",
-    signal: deadline(),
-    body: json({ md5, size: file.size, chunks: Math.ceil(file.size / CHUNK) }),
-  });
-  const path = "/uploads/" + id;
-  const status = await api<Status>(path, { signal: deadline() });
-  if (status.published) throw new Error("already_published");
-  if (!status.completed) {
-    await sendMissing(file, path, status.uploaded, signal, report);
-    report("正在处理视频", 85);
-    await api(path + "/complete", { method: "POST", signal: deadline(120000) });
+  let id = "";
+  let objectKey: string | undefined;
+  if (viewerId) {
+    // The plain capabilities path is cached for anonymous navigation. Upload
+    // eligibility must be checked with this viewer's cookie and precondition.
+    const caps = await api<{ directVideoUpload?: boolean }>("/capabilities?upload=1", {
+      cache: "no-store", signal: deadline(),
+    });
+    if (sessionSnapshot().viewer !== viewerId) throw new Error("viewer_changed");
+    const key = `owlet-object-upload:${viewerId}:${md5}`;
+    const legacyKey = `owlet-upload:${viewerId}:${md5}`;
+    const legacy = localStorage.getItem(legacyKey);
+    if (legacy && caps.directVideoUpload && !localStorage.getItem(key)) {
+      try {
+        const status = await api<Status>("/uploads/" + encodeURIComponent(legacy), { signal: deadline() });
+        if (!status.published) id = legacy;
+      } catch (err) {
+        if (!(err instanceof Error) || !["upload_not_found", "invalid_upload", "upload_expired"].includes(err.message)) throw err;
+      }
+      if (!id) localStorage.removeItem(legacyKey);
+    }
+    if (!id && (caps.directVideoUpload || localStorage.getItem(key))) {
+      const { uploadVideoObject } = await import("./objectUpload");
+      let phase = "正在上传";
+      let percent = 15;
+      const session = await uploadVideoObject(file, md5, key, !!caps.directVideoUpload,
+        n => report(phase, percent = n), label => report(phase = label, percent), signal);
+      if (session?.state === "published") {
+        localStorage.removeItem(key);
+        throw new Error("already_published");
+      }
+      if (session?.state === "ready") {
+        objectKey = key;
+        id = session.uploadId;
+      }
+    }
+  }
+  if (!objectKey) {
+    if (!id) {
+      const upload = await api<{ id: string }>("/uploads", {
+        method: "POST", signal: deadline(),
+        body: json({ md5, size: file.size, chunks: Math.ceil(file.size / CHUNK) }),
+      });
+      id = upload.id;
+    }
+    const path = "/uploads/" + id;
+    const status = await api<Status>(path, { signal: deadline() });
+    if (status.published) throw new Error("already_published");
+    if (!status.completed) {
+      await sendMissing(file, path, status.uploaded, signal, report);
+      report("正在处理视频", 85);
+      await api(path + "/complete", { method: "POST", signal: deadline(120000) });
+    }
   }
   let coverId = "";
   if (cover) {
@@ -94,13 +135,13 @@ async function preparePublication(
     });
     coverId = result.coverId;
   }
-  return { id, body: json({ uploadId: id, title, description, coverId }) };
+  return { id, objectKey, body: json({ uploadId: id, title, description, coverId, uploadBackend: objectKey ? "object" : undefined }) };
 }
 
 // Keep the final request only in this form. Repeating /uploads after a lost
 // success response could allocate a second upload for the same file.
 export type PublishRetry = {
-  pending?: { draft: Draft; accountVersion: number; id: string; body: string };
+  pending?: { draft: Draft; accountVersion: number; id: string; objectKey?: string; body: string };
 };
 
 function uncertainResult(error: unknown) {
@@ -119,17 +160,19 @@ export async function publishVideo(
   if (pending && pending.accountVersion !== accountVersion) throw new Error("viewer_changed");
   const resume = pending && pending.draft.file === draft.file && pending.draft.cover === draft.cover &&
     pending.draft.title === draft.title && pending.draft.description === draft.description;
-  const { id, body } = resume ? pending : await preparePublication(draft, signal, report);
+  const { id, body, objectKey } = resume ? pending : await preparePublication(draft, signal, report);
 
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted();
     if (sessionSnapshot().accountVersion !== accountVersion) throw new Error("viewer_changed");
     report(attempt || resume ? "正在确认发布结果" : "正在发布", 95);
     try {
-      return await api<Video>("/videos", {
+      const video = await api<Video>("/videos", {
         method: "POST", headers: { "Idempotency-Key": id }, body,
         signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
       });
+      if (objectKey && localStorage.getItem(objectKey) === id) localStorage.removeItem(objectKey);
+      return video;
     } catch (error) {
       signal.throwIfAborted();
       // A failed COMMIT acknowledgement doesn't tell us whether MySQL committed.
@@ -143,6 +186,6 @@ export async function publishVideo(
     }
   }
   if (sessionSnapshot().accountVersion !== accountVersion) throw new Error("viewer_changed");
-  retry.pending = { draft: { ...draft }, accountVersion, id, body };
+  retry.pending = { draft: { ...draft }, accountVersion, id, body, objectKey };
   throw new Error("publish_unconfirmed");
 }

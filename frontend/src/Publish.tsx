@@ -48,7 +48,7 @@ export default function Publish({
     setError("");
     try {
       const video = await publishVideo(
-        { file, cover, title, description }, controller.signal,
+        { file, cover, title, description, viewerId: user.id }, controller.signal,
         (phase, percent) => {
           if (controller.signal.aborted) return;
           setPhase(phase);
@@ -70,7 +70,7 @@ export default function Publish({
       }
     } finally {
       active.current = null;
-      if (!controller.signal.aborted) setBusy(false);
+      setBusy(false);
     }
   };
   if (!user)
@@ -164,6 +164,13 @@ export default function Publish({
             />
           </label>
           <p className="publish-note">请发布你有权分享的内容。</p>
+          {busy && (phase === "正在上传" || phase === "正在校验视频") && (
+            <Button type="button" variant="secondary" onClick={() => {
+              active.current?.abort();
+              setPhase("上传已取消");
+              setProgress(0);
+            }}>取消上传</Button>
+          )}
           <Button type="submit" disabled={busy || !file}>
             <Icon name="upload" />
             {busy ? `${phase} · ${progress}%` : "发布视频"}

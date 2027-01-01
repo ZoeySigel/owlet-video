@@ -23,6 +23,23 @@ func uploadTime(tx *gorm.DB) (time.Time, error) {
 	return now, err
 }
 
+// Both upload backends acquire the same admission lock before the first
+// consistent read. The production object_upload_budgets row remains intact.
+func (a *App) checkUploadCapacity(tx *gorm.DB, now time.Time, size int64) error {
+	capacity := a.cfg.MaxMediaBytes
+	if a.hasObjectUploads || a.objects != nil {
+		var reserved int64
+		if err := tx.Model(&ObjectUpload{}).Where("state IN ? AND expires_at > ?", []string{objectUploading, objectChecking, objectReady}, now).Select("COALESCE(SUM(size),0)").Scan(&reserved).Error; err != nil {
+			return err
+		}
+		if reserved > capacity {
+			return errMediaCapacity
+		}
+		capacity -= reserved
+	}
+	return checkMediaCapacity(tx, now.Add(-uploadTTL), capacity, size)
+}
+
 // Each live unpublished upload reserves its declared bytes, including after
 // assembly. Publishing moves them to video in one commit. Moderated videos
 // still occupy disk and are absent from the public videos view.
