@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
+	"gorm.io/gorm"
 	"io"
 	"net/http"
 	"os"
@@ -77,13 +79,48 @@ func (a *App) saveImage(c *gin.Context, folder string) (string, error) {
 }
 
 func (a *App) uploadAvatar(c *gin.Context) {
-	name, err := a.saveImage(c, filepath.Join("media", "avatars"))
+	folder := filepath.Join("media", "avatars")
+	useObjects := a.objects != nil && a.cfg.ObjectStorage.ReadFirst
+	if useObjects {
+		folder = filepath.Join("tmp", "avatars")
+	}
+	name, err := a.saveImage(c, folder)
 	if err != nil {
 		errorJSON(c, 400, "invalid_image")
 		return
 	}
-	url := mediaURL("avatars/" + name)
-	if err := a.db.WithContext(c.Request.Context()).Model(&User{}).Where("id = ?", currentID(c)).Update("avatar_url", url).Error; err != nil {
+	key := "avatars/" + name
+	url := mediaURL(key)
+	db := a.db.WithContext(c.Request.Context())
+	update := func(tx *gorm.DB) error {
+		return tx.Model(&User{}).Where("id = ?", currentID(c)).Update("avatar_url", url).Error
+	}
+	if useObjects {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), objectRequestLimit)
+		defer cancel()
+		src := filepath.Join(a.cfg.DataDir, folder, name)
+		defer os.Remove(src)
+		file, err := os.Open(src)
+		if err != nil {
+			objectUploadError(c, err)
+			return
+		}
+		defer file.Close()
+		if err := a.objects.importFile(ctx, key, file); err != nil {
+			objectUploadError(c, err)
+			return
+		}
+		err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := registerObjectMedia(tx, key); err != nil {
+				return err
+			}
+			return update(tx)
+		})
+		if err != nil {
+			objectUploadError(c, err)
+			return
+		}
+	} else if err := update(db); err != nil {
 		errorJSON(c, 500, "update_failed")
 		return
 	}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Owlet Video MinIO object storage
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=owlet-minio
+Group=owlet-minio
+EnvironmentFile=/etc/owlet-video/minio.env
+Environment=HOME=/var/lib/owlet-minio
+Environment=GOMEMLIMIT=360MiB
+ExecStart=/usr/local/libexec/owlet-minio server --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 /var/lib/owlet-minio
+StateDirectory=owlet-minio
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+MemoryHigh=448M
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

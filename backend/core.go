@@ -49,6 +49,16 @@ func (a *App) initCore() error {
 	if err := coreReady(a.db); err != nil {
 		return err
 	}
+	// Older, local-only installations have no object tables. Keep counting
+	// outstanding reservations even when direct upload is switched off.
+	if err := a.db.Raw("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='object_uploads')").Row().Scan(&a.hasObjectUploads); err != nil {
+		return err
+	}
+	if a.objects != nil {
+		if err := checkObjectSchema(a.db); err != nil {
+			return err
+		}
+	}
 	fc := cache.NewFeedCache(a.redis)
 	fr := feedrepo.New(a.db)
 	c := &coreServices{cache: fc}
@@ -93,6 +103,11 @@ func (a *App) coreWorker(parent context.Context) error {
 			cancel(errors.New("worker broker disconnected"))
 		}
 	}()
+	if a.objects != nil {
+		done := make(chan struct{})
+		go func() { defer close(done); a.runObjectUploadWorker(ctx) }()
+		defer func() { cancel(nil); <-done }()
+	}
 	if err := worker.consume(ctx); err != nil {
 		return err
 	}

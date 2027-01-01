@@ -1,0 +1,2 @@
+deploy/backup.sh text eol=lf
+deploy/minio/install.sh text eol=lf

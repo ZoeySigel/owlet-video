@@ -12,6 +12,8 @@
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.2.8",
     "@fontsource/manrope": "^5.2.8",
+    "@uppy/aws-s3": "6.3.1",
+    "@uppy/core": "6.3.2",
     "next": "16.3.5",
     "react": "19.3.0",
     "react-dom": "19.3.0",

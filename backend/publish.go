@@ -40,7 +40,7 @@ func publicationKey(values []string) (*string, bool) {
 }
 
 func (a *App) publishVideo(c *gin.Context) {
-	var body struct{ UploadID, Title, Description, CoverID string }
+	var body struct{ UploadID, Title, Description, CoverID, UploadBackend string }
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
 	if c.ShouldBindJSON(&body) != nil || strings.TrimSpace(body.Title) == "" || utf8.RuneCountInString(body.Title) > 160 || utf8.RuneCountInString(body.Description) > 2000 {
 		errorJSON(c, 400, "invalid_video")
@@ -60,10 +60,32 @@ func (a *App) publishVideo(c *gin.Context) {
 		return
 	}
 	v := Video{UserID: currentID(c), Title: strings.TrimSpace(body.Title), Description: body.Description}
+	if body.UploadBackend == "object" {
+		if a.objects == nil {
+			errorJSON(c, 503, "object_storage_unavailable")
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), objectRequestLimit)
+		defer cancel()
+		created, err := a.publishObjectVideo(ctx, body.UploadID, body.CoverID, key, &v)
+		a.publicationResponse(c, created, v, err)
+		return
+	}
+	if body.UploadBackend != "" && body.UploadBackend != "local" {
+		errorJSON(c, 400, "invalid_upload")
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
 	defer cancel()
 	created, err := a.publishUpload(ctx, body.UploadID, body.CoverID, key, &v)
+	a.publicationResponse(c, created, v, err)
+}
+
+func (a *App) publicationResponse(c *gin.Context, created bool, v Video, err error) {
+	var invalid uploadRequestError
 	switch {
+	case errors.As(err, &invalid):
+		errorJSON(c, invalid.status, invalid.code)
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		errorJSON(c, 404, "upload_not_found")
 	case errors.Is(err, domainvideo.ErrDuplicateIdempotencyKey):
@@ -165,18 +187,10 @@ func (a *App) publishUpload(ctx context.Context, id, coverID string, key *string
 			}
 			files = append(files, mediaLink{src, filepath.Join(root, "media", filepath.FromSlash(v.CoverPath))})
 		}
-		if err := a.createCoreVideo(tx, v, key); err != nil {
+		if err := a.insertPublication(tx, v, key); err != nil {
 			return err
-		}
-		if tags := videoTags(*v); len(tags) > 0 {
-			if err := tx.Create(&tags).Error; err != nil {
-				return err
-			}
 		}
 		if err := tx.Model(&u).Update("published", true).Error; err != nil {
-			return err
-		}
-		if err := enqueueVideo(tx, v.ID, v.UserID); err != nil {
 			return err
 		}
 		return linkMedia(files)
@@ -190,6 +204,20 @@ func (a *App) publishUpload(ctx context.Context, id, coverID string, key *string
 		}
 	}
 	return len(files) != 0, nil
+}
+
+// The publication and its event always commit in the same transaction,
+// irrespective of where the media bytes live.
+func (a *App) insertPublication(tx *gorm.DB, v *Video, key *string) error {
+	if err := a.createCoreVideo(tx, v, key); err != nil {
+		return err
+	}
+	if tags := videoTags(*v); len(tags) > 0 {
+		if err := tx.Create(&tags).Error; err != nil {
+			return err
+		}
+	}
+	return enqueueVideo(tx, v.ID, v.UserID)
 }
 
 type mediaLink struct{ source, destination string }

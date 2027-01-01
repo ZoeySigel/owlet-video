@@ -24,8 +24,17 @@ func (a *App) router() *gin.Engine {
 	r.Use(gin.Recovery(), gin.Logger(), a.sameOrigin())
 	r.Use(metrics.HTTPMiddleware())
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/media/*key", a.serveMedia)
+	r.HEAD("/media/*key", a.serveMedia)
 	r.GET("/api/v1/capabilities", func(c *gin.Context) {
-		c.JSON(200, gin.H{"engine": "gcfeed", "recommendation": true, "favorites": true, "baseline": coreBaseline})
+		if a.objects != nil && a.cfg.ObjectStorage.DirectUpload && a.cfg.ObjectStorage.PilotUserID != "" {
+			a.authenticate(c, true)
+			return
+		}
+		c.Next()
+	}, func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(200, gin.H{"engine": "gcfeed", "recommendation": true, "favorites": true, "baseline": coreBaseline, "directVideoUpload": a.directObjectUploadEnabled(c)})
 	})
 	a.adminRoutes(r)
 	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
@@ -48,6 +57,7 @@ func (a *App) router() *gin.Engine {
 	v.GET("/users/:id/following", a.following)
 	auth := v.Group("")
 	auth.Use(a.auth())
+	a.objectUploadRoutes(auth)
 	auth.PATCH("/me", a.updateMe)
 	auth.PATCH("/auth/password", a.changePassword)
 	auth.POST("/me/avatar", a.uploadAvatar)

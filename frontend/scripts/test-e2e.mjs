@@ -37,20 +37,24 @@ const password = randomBytes(24).toString("hex");
 const title = "Browser smoke " + suffix;
 const comment = "Browser comment " + suffix;
 const fixture = fileURLToPath(new URL("../../backend/testdata/seed/clip-0.mp4", import.meta.url));
-const source = readFileSync(fixture);
+const direct = process.env.E2E_OBJECT_UPLOAD === "1";
+const free = Buffer.alloc(5 * 1024 * 1024);
+free.writeUInt32BE(free.length);
+free.write("free", 4);
+const source = direct ? Buffer.concat([readFileSync(fixture), free]) : readFileSync(fixture);
 const browser = await chromium.launch({
   headless: true,
   executablePath: process.env.CHROMIUM_PATH || undefined,
 });
 const page = await browser.newPage({ viewport: { width: 1400, height: 980 }, serviceWorkers: "block" });
-page.setDefaultTimeout(15000);
+page.setDefaultTimeout(direct ? 60000 : 15000);
 const calls = [];
 const errors = [];
 let step = "open account";
 page.on("pageerror", error => errors.push(error.name));
 page.on("response", response => {
   const path = new URL(response.url()).pathname;
-  if (path.startsWith("/api/")) calls.push([response.request().method(), path, response.status()]);
+  if (path.startsWith("/api/") || path.startsWith("/owlet-staging/")) calls.push([response.request().method(), path, response.status()]);
 });
 await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
 
@@ -79,7 +83,15 @@ try {
 
   step = "publish";
   await page.locator("header .button").first().click();
-  await page.locator(".dropzone input").setInputFiles(fixture);
+  await page.locator(".dropzone input").setInputFiles(direct
+    ? { name: "two-parts.mp4", mimeType: "video/mp4", buffer: source }
+    : fixture);
+  if (direct) {
+    await page.locator(".publish-fields input[type=file]").setInputFiles({
+      name: "cover.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+    });
+  }
   await page.getByPlaceholder("输入视频标题").fill(title);
   await page.locator(".publish-fields textarea").fill("Local smoke #owlet");
   // Let the real API commit, then hide the first response from the browser.
@@ -104,12 +116,21 @@ try {
     assert.equal(publication.request().headers()["idempotency-key"], dropped.key);
     assert.equal(publication.request().postData(), dropped.body);
     assert.equal(video.id, dropped.id);
-    assert.equal(calls.filter(([m, p]) => m === "POST" && p === "/api/v1/uploads").length, 1);
+    assert.equal(calls.filter(([m, p]) => m === "POST" && p === (direct ? "/api/v1/s3/multipart" : "/api/v1/uploads")).length, 1);
     console.log("PASS dropped HTTP 201, replayed identical publish as HTTP 200, same video", video.id);
   } else {
     assert.equal(publication.status(), 201);
   }
-  assert.ok(calls.some(([m, p, s]) => m === "PUT" && p.endsWith("/chunks/0") && s === 200));
+  if (direct) {
+    assert.equal(publication.request().postDataJSON().uploadBackend, "object");
+    assert.equal(calls.filter(([m, p, s]) => m === "PUT" && p.startsWith("/owlet-staging/pending/") && s === 200).length, 2);
+    assert.ok(video.coverUrl.startsWith("/media/covers/"));
+    const cover = await page.request.get(origin + video.coverUrl, { maxRedirects: 1 });
+    assert.equal(cover.status(), 200);
+    assert.equal(cover.headers()["content-type"], "image/png");
+  } else {
+    assert.ok(calls.some(([m, p, s]) => m === "PUT" && p.endsWith("/chunks/0") && s === 200));
+  }
   assert.ok(calls.some(([m, p, s]) => m === "POST" && p.endsWith("/complete") && s === 200));
   await page.waitForURL(origin + "/?view=watch&id=" + video.id);
   await page.getByRole("heading", { name: title }).waitFor();
@@ -120,7 +141,12 @@ try {
   const media = new URL(await player.getAttribute("src"), origin);
   assert.equal(media.origin, origin);
   assert.ok(media.pathname.startsWith("/media/"));
-  const range = await page.request.get(media.href, { headers: { Range: "bytes=0-63" }, maxRedirects: 0 });
+  if (direct) {
+    const head = await page.request.head(media.href, { maxRedirects: 1 });
+    assert.equal(head.status(), 200);
+    assert.equal(Number(head.headers()["content-length"]), source.length);
+  }
+  const range = await page.request.get(media.href, { headers: { Range: "bytes=0-63" }, maxRedirects: direct ? 1 : 0 });
   assert.equal(range.status(), 206);
   assert.equal(range.headers()["content-range"], "bytes 0-63/" + source.byteLength);
   assert.ok((await range.body()).equals(source.subarray(0, 64)));

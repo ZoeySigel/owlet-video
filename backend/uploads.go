@@ -27,6 +27,7 @@ const (
 var (
 	errMediaCapacity = errors.New("media_capacity_reached")
 	errDiskSpace     = errors.New("disk_space_low")
+	errDirectUpload  = errors.New("direct_upload_required")
 	errCompleted     = errors.New("already_completed")
 	errUploadExpired = errors.New("upload_expired")
 )
@@ -98,7 +99,10 @@ func (a *App) initUpload(c *gin.Context) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if err := checkMediaCapacity(tx, cutoff, a.cfg.MaxMediaBytes, u.Size); err != nil {
+		if a.directObjectUploadEnabled(c) {
+			return errDirectUpload
+		}
+		if err := a.checkUploadCapacity(tx, now, u.Size); err != nil {
 			return err
 		}
 		if free, err := freeBytes(a.cfg.DataDir); err == nil && free < uint64(diskReserve+u.Size) {
@@ -109,6 +113,8 @@ func (a *App) initUpload(c *gin.Context) {
 		return tx.Create(&u).Error
 	})
 	switch {
+	case errors.Is(err, errDirectUpload):
+		errorJSON(c, 409, err.Error())
 	case errors.Is(err, errMediaCapacity), errors.Is(err, errDiskSpace):
 		errorJSON(c, 507, err.Error())
 	case err != nil:

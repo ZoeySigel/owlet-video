@@ -49,7 +49,7 @@ Owlet Video 是一个前后端分离的视频社区，提供视频发布与播�
 
 前端按页面管理请求生命周期。仅公开资源可复用短时缓存，账号切换会使旧请求失效。上传、互动等请求可携带 `X-Owlet-Viewer` 作为当前账号的前置条件。服务端从会话确认身份，账号不匹配时返回 HTTP 409 和 `viewer_changed`，客户端应重新读取账号并让用户确认操作。
 
-视频、封面、头像及上传临时文件存储在本地文件系统，数据库与媒体文件共同构成站点的持久化数据。
+默认使用本地文件系统。配置 [MinIO](deploy/minio/README.md) 后，浏览器可通过同源签名 URL 直传分片，Worker 从私有暂存桶校验 MP4、长度和 MD5，再由发布事务登记正式媒体。旧文件和新对象共用 `/media/` 路径。备份需覆盖数据库、本地文件和已登记对象。
 
 ## 快速启动
 
@@ -221,6 +221,7 @@ E2E_ORIGIN=http://localhost:3000 \
 | 账号与会话 | `POST /auth/register`、`POST /auth/login`、`POST /auth/refresh`、`POST /auth/logout`、`GET /auth/me` |
 | 资料与主页 | `PATCH /me`、`POST /me/avatar`、`GET /users/:id`、`GET /users/:id/videos`、`GET /users/:id/follow` |
 | 内容发现 | `GET /videos`、`GET /feed-items`、`POST /feed-queries`、`GET /tags/:tag/videos` |
+| 对象直传 | `POST /s3/multipart`、`GET /s3/multipart/:id/:part`、`POST /s3/multipart/:id/complete`、`GET /object-uploads/:id` |
 | 上传与发布 | `POST /uploads`、`PUT /uploads/:id/chunks/:index`、`POST /uploads/:id/complete`、`POST /videos` |
 | 互动与关系 | `PUT/DELETE /videos/:id/like`、`GET/POST /videos/:id/comments`、`PUT/DELETE /users/:id/follow` |
 | 消息与通知 | `GET/POST /messages/:peer`、`GET /messages/:peer/history`、`GET /notifications`、`GET /notifications/stream`、`GET /message-center` |
@@ -267,7 +268,9 @@ E2E_ORIGIN=http://localhost:3000 \
 | 200 | 找到同一条公开视频，返回当前数据，无需重新上传 |
 | 400 `invalid_idempotency_key` | 请求头格式不合法 |
 | 409 `idempotency_conflict` | 另一份可发布的上传占用了同一作者的键，或重试内容与当前视频不符 |
-| 404 `upload_not_found` | 无权访问、上传不可发布，或已发布但没有可重放的公开视频。无键客户端重复提交仍返回 404 |
+| 404 `upload_not_found` | 无权访问、上传不可发布，或已发布但没有可重放的公开视频。本地上传无键重复提交仍返回 404 |
+
+直传发布须在请求体保留 `uploadBackend: "object"`。兼容原直传客户端，未携带发布键时可凭本账号已发布的对象上传 ID 取回对应的公开视频。
 
 浏览器遇到网络中断、超时、成功响应无法解析或网关 502/504 时，自动重试最后的发布请求一次。仍无法确认时，可在同一页面保持草稿不变再次提交。刷新页面、切换账号或修改草稿后，请先到个人主页核对。详见[发布重试与一致性](deploy/architecture.md#发布重试与一致性)。
 
