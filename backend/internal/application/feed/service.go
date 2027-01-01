@@ -505,14 +505,10 @@ func (s *FollowingStrategy) listFollowingItems(ctx context.Context, viewerID int
 			return nil, err
 		}
 		items, ok, err := s.followingIndex.ListFollowingIndexPage(ctx, viewerID, authorIDs, parsedCursor, limit)
-		// Redis may still contain an unfollowed author, miss evicted entries or
-		// end before the SQL cursor does. Only use complete, visible pages.
+		// A full index page may still have gaps during fanout or eviction.
+		// Include the lookahead row in validation before advancing the cursor.
 		if err == nil && ok && len(items) == limit {
-			ids := make([]int64, len(items))
-			for i, item := range items {
-				ids[i] = item.VideoID
-			}
-			valid, err := s.repo.CanShowFollowing(ctx, viewerID, ids)
+			valid, err := s.repo.MatchesFollowingPage(ctx, viewerID, parsedCursor, items)
 			if err != nil {
 				return nil, err
 			}

@@ -120,26 +120,56 @@ func (r *Repository) followingVideos(ctx context.Context, viewerID int64) *gorm.
 		Where("f.user_id = ? AND f.status = ? AND v.status = ? AND v.published_at IS NOT NULL", viewerID, domainrelation.FollowStatusActive, domainvideo.StatusPublished)
 }
 
-func (r *Repository) CanShowFollowing(ctx context.Context, viewerID int64, ids []int64) (bool, error) {
-	var count int64
-	err := r.followingVideos(ctx, viewerID).Where("v.id IN ?", ids).Count(&count).Error
-	return count == int64(len(ids)), err
+func (r *Repository) followingWindow(ctx context.Context, viewerID int64, cursor *domainfeed.TimelineCursor) *gorm.DB {
+	query := r.followingVideos(ctx, viewerID).Select("v.id AS video_id, v.author_id, v.published_at")
+	if cursor != nil {
+		query = query.Where(
+			"(v.published_at < ? OR (v.published_at = ? AND v.id < ?))",
+			cursor.PublishedAt, cursor.PublishedAt, cursor.VideoID,
+		)
+	}
+	return query
+}
+
+// MatchesFollowingPage checks the visible interval [last, cursor) without
+// sorting the user's whole feed. One extra row proves that the cache has a gap.
+func (r *Repository) MatchesFollowingPage(ctx context.Context, viewerID int64, cursor *domainfeed.TimelineCursor, items []*domainfeed.FeedPageItem) (bool, error) {
+	if len(items) == 0 {
+		return false, nil
+	}
+	last := items[len(items)-1]
+	var rows []domainfeed.FeedPageItem
+	err := r.followingWindow(ctx, viewerID, cursor).
+		Where("(v.published_at > ? OR (v.published_at = ? AND v.id >= ?))", last.PublishedAt, last.PublishedAt, last.VideoID).
+		Limit(len(items) + 1).Scan(&rows).Error
+	if err != nil || len(rows) != len(items) {
+		return false, err
+	}
+
+	byID := make(map[int64]domainfeed.FeedPageItem, len(rows))
+	for _, row := range rows {
+		byID[row.VideoID] = row
+	}
+	for i, item := range items {
+		if i > 0 {
+			prev := items[i-1]
+			if item.PublishedAt.After(prev.PublishedAt) || (item.PublishedAt.Equal(prev.PublishedAt) && item.VideoID >= prev.VideoID) {
+				return false, nil
+			}
+		}
+		row, ok := byID[item.VideoID]
+		if !ok || row.AuthorID != item.AuthorID || !row.PublishedAt.Equal(item.PublishedAt) {
+			return false, nil
+		}
+		delete(byID, item.VideoID)
+	}
+	return true, nil
 }
 
 // ListFollowingPage 按关注关系读取关注流，作为 Redis 关注索引冷启动和缺失时的真相源兜底。
 func (r *Repository) ListFollowingPage(ctx context.Context, viewerID int64, cursor *domainfeed.TimelineCursor, limit int) ([]*domainfeed.FeedPageItem, error) {
 	var models []domainfeed.FeedPageItem
-	query := r.followingVideos(ctx, viewerID).Select("v.id AS video_id, v.author_id, v.published_at")
-
-	if cursor != nil {
-		query = query.Where(
-			"(v.published_at < ? OR (v.published_at = ? AND v.id < ?))",
-			cursor.PublishedAt,
-			cursor.PublishedAt,
-			cursor.VideoID,
-		)
-	}
-
+	query := r.followingWindow(ctx, viewerID, cursor)
 	err := query.
 		Order("v.published_at DESC").
 		Order("v.id DESC").

@@ -222,7 +222,7 @@ func (c *FeedCache) BackfillInbox(ctx context.Context, authorID, userID int64, i
 		if item == nil || item.VideoID <= 0 || item.PublishedAt.IsZero() {
 			continue
 		}
-		members = append(members, redis.Z{Score: followingIndexScore(item.PublishedAt, item.VideoID), Member: followingIndexMember(item.VideoID, authorID, item.PublishedAt)})
+		members = append(members, followingMember(item, authorID))
 	}
 	if len(members) == 0 {
 		return nil
@@ -245,14 +245,13 @@ func (c *FeedCache) AddInboxItems(ctx context.Context, authorID int64, userIDs [
 		maxLen = 1000
 	}
 	pipe := c.client.Pipeline()
-	score := followingIndexScore(item.PublishedAt, item.VideoID)
-	member := followingIndexMember(item.VideoID, authorID, item.PublishedAt)
+	member := followingMember(item, authorID)
 	for _, userID := range userIDs {
 		if userID <= 0 {
 			continue
 		}
 		key := followingInboxKey(userID)
-		pipe.ZAdd(ctx, key, redis.Z{Score: score, Member: member})
+		pipe.ZAdd(ctx, key, member)
 		pipe.ZRemRangeByRank(ctx, key, 0, -maxLen-1)
 		pipe.Expire(ctx, key, followingIndexKeyTTL)
 	}
@@ -268,10 +267,9 @@ func (c *FeedCache) AddAuthorOutboxItem(ctx context.Context, authorID int64, ite
 		maxLen = 500
 	}
 	key := followingAuthorOutboxKey(authorID)
-	score := followingIndexScore(item.PublishedAt, item.VideoID)
-	member := followingIndexMember(item.VideoID, authorID, item.PublishedAt)
+	member := followingMember(item, authorID)
 	pipe := c.client.Pipeline()
-	pipe.ZAdd(ctx, key, redis.Z{Score: score, Member: member})
+	pipe.ZAdd(ctx, key, member)
 	pipe.ZRemRangeByRank(ctx, key, 0, -maxLen-1)
 	pipe.Expire(ctx, key, followingIndexKeyTTL)
 	_, err := pipe.Exec(ctx)
@@ -292,17 +290,15 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 	pipe := c.client.Pipeline()
 
 	rangeCommands := make([]*redis.StringSliceCmd, 0, len(keys))
-	minScore := "-inf"
-	maxScore := "+inf"
+	maxMember := "+"
 	if cursor != nil {
-		maxScore = fmt.Sprintf("(%f", followingIndexScore(cursor.PublishedAt, cursor.VideoID))
+		// The position is a strict prefix of the member, so this excludes the
+		// cursor video regardless of its author suffix or which index supplied it.
+		maxMember = "(" + followingPosition(cursor.PublishedAt, cursor.VideoID)
 	}
 	for _, key := range keys {
-
-		rangeCommands = append(rangeCommands, pipe.ZRevRangeByScore(ctx, key, &redis.ZRangeBy{
-			Min:   minScore,
-			Max:   maxScore,
-			Count: int64(limit),
+		rangeCommands = append(rangeCommands, pipe.ZRevRangeByLex(ctx, key, &redis.ZRangeBy{
+			Min: "-", Max: maxMember, Count: int64(limit),
 		}))
 	}
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
@@ -320,13 +316,10 @@ func (c *FeedCache) ListFollowingIndexPage(ctx context.Context, viewerID int64, 
 		for _, member := range members {
 			item, ok := feedPageItemFromFollowingMember(member)
 			if !ok {
-				continue
+				return nil, false, nil
 			}
-			if commandIndex > 0 && item.AuthorID > 0 {
-
-				if _, followed := allowedAuthors[item.AuthorID]; !followed {
-					continue
-				}
+			if _, allowed := allowedAuthors[item.AuthorID]; commandIndex > 0 && !allowed {
+				return nil, false, nil
 			}
 			if _, exists := seen[item.VideoID]; exists {
 				continue
@@ -438,45 +431,43 @@ func feedStatKey(videoID int64) string {
 }
 
 func followingInboxKey(userID int64) string {
-	return fmt.Sprintf("feed:following:inbox:v1:%d", userID)
+	return fmt.Sprintf("feed:following:inbox:v2:%d", userID)
 }
 
 func followingAuthorOutboxKey(authorID int64) string {
-	return fmt.Sprintf("feed:following:author:v1:%d", authorID)
+	return fmt.Sprintf("feed:following:author:v2:%d", authorID)
 }
 
-func followingIndexScore(publishedAt time.Time, videoID int64) float64 {
-	return float64(publishedAt.UTC().Unix()*1000000 + videoID%1000000)
+// The v2 sets use zero scores so range reads and rank trimming both compare
+// the full SQL ordering tuple. Fixed-width UTC preserves fractional seconds.
+const followingTimeLayout = "20060102150405.000000000"
+
+func followingPosition(at time.Time, videoID int64) string {
+	return fmt.Sprintf("%s:%019d", at.UTC().Format(followingTimeLayout), videoID)
 }
 
-func followingIndexMember(videoID int64, authorID int64, publishedAt time.Time) string {
-	return fmt.Sprintf("%d:%d:%s", videoID, authorID, publishedAt.UTC().Format(time.RFC3339Nano))
+func followingMember(item *domainfeed.FeedPageItem, authorID int64) redis.Z {
+	return redis.Z{Member: followingPosition(item.PublishedAt, item.VideoID) + ":" + strconv.FormatInt(authorID, 10)}
 }
 
 func feedPageItemFromFollowingMember(member string) (*domainfeed.FeedPageItem, bool) {
 	parts := strings.SplitN(member, ":", 3)
-	if len(parts) != 2 && len(parts) != 3 {
+	if len(parts) != 3 || len(parts[1]) != 19 {
 		return nil, false
 	}
-	videoID, err := strconv.ParseInt(parts[0], 10, 64)
+	at, err := time.Parse(followingTimeLayout, parts[0])
+	if err != nil || at.IsZero() {
+		return nil, false
+	}
+	videoID, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || videoID <= 0 {
 		return nil, false
 	}
-	authorID := int64(0)
-	publishedAtIndex := 1
-	if len(parts) == 3 {
-		authorID, _ = strconv.ParseInt(parts[1], 10, 64)
-		publishedAtIndex = 2
-	}
-	publishedAt, err := time.Parse(time.RFC3339Nano, parts[publishedAtIndex])
-	if err != nil || publishedAt.IsZero() {
+	authorID, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || authorID <= 0 {
 		return nil, false
 	}
-	return &domainfeed.FeedPageItem{
-		VideoID:     videoID,
-		AuthorID:    authorID,
-		PublishedAt: publishedAt,
-	}, true
+	return &domainfeed.FeedPageItem{VideoID: videoID, AuthorID: authorID, PublishedAt: at}, true
 }
 
 func int64Set(values []int64) map[int64]struct{} {
