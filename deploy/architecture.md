@@ -13,6 +13,14 @@
 
 视频、统计、标签、上传发布标记和 `outboxes` 记录在一个事务中写入。Worker 确认整批消息已路由到 `owlet.events` 后才写 `published_at`。消费时重新读取公开视频，再投递至 `owlet.core.published` 和 `owlet.core.embedding`。下架视频跳过转发，恢复时产生新事件。按**至少一次投递**处理重复消息。旧版可能在转发前就写入 `processed_events`，仅凭该记录无法判断分发是否完成。
 
+### 多 Worker 领取与故障恢复
+
+- Worker 使用 MySQL 8.4 InnoDB 的 `READ COMMITTED` 事务和 `FOR UPDATE SKIP LOCKED`，按创建时间和事件 ID 最多领取 128 条。查询指定项目已有的 `idx_outbox_pending_created (published_at, created_at)` 索引，利用 InnoDB 附带的主键顺序，避免先锁定整批待发记录再排序。升级前用 `SHOW INDEX FROM outboxes` 核对索引，旧 Worker 须全部退出后再并行启动新版。
+- 每个投递循环在等待 RabbitMQ 确认期间占用一个数据库连接和所领行的锁。领取、投递和写回共享 5 秒超时，空轮询在事务结束后等待。不同批次可能乱序到达。未确认、不可路由、取消或写回失败时回滚，其他 Worker 可重领。进程崩溃后由 MySQL 在连接断开时释放锁，网络分区时回收速度取决于服务端检测断线的时间。
+- 若消息已送达而数据库未提交，重领仍使用相同的事件 ID、AMQP `MessageId` 和消息体。下游继续按至少一次投递处理。待发查询包含已领取但尚未提交的行。
+
+### 消费与重试
+
 - 中转失败通过 `owlet.retry` 延迟 10 秒，最多重试 3 次，耗尽后进入 `owlet.dead`。
 - 核心队列处理失败依次等待 1、2、4 秒重试。仍失败或 JSON 无法解码时，将原消息持久化到同名加 `.dead` 的队列，确认成功后才应答原消息。归档失败会关闭连接，由 RabbitMQ 重投未确认消息。
 

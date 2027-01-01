@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -38,44 +39,70 @@ func enqueueVideo(tx *gorm.DB, videoID, userID uint) error {
 
 const outboxBatchSize = 128
 
-// Confirm the entire bounded batch before marking rows published. Uncertain
-// batches can replay. Downstream writes must be idempotent.
 func (a *App) publishOutbox(ctx context.Context, conn *amqp.Connection, ch *amqp.Channel, confirm <-chan amqp.Confirmation) error {
 	returned := ch.NotifyReturn(make(chan amqp.Return, outboxBatchSize))
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		var rows []Outbox
-		if err := a.db.WithContext(ctx).Where("published_at IS NULL").Order("created_at ASC, id ASC").Limit(outboxBatchSize).Find(&rows).Error; err != nil {
+	for ctx.Err() == nil {
+		n, err := a.relayOutboxBatch(ctx, func(batchCtx context.Context, rows []Outbox) error {
+			// PublishWithContext does not interrupt a blocked socket write.
+			stop := context.AfterFunc(batchCtx, func() { _ = conn.CloseDeadline(time.Now()) })
+			defer stop()
+			return sendOutboxBatch(batchCtx, ch, confirm, returned, rows)
+		})
+		if err != nil {
 			return err
 		}
-		if len(rows) == 0 {
+		if n == 0 {
 			timer := time.NewTimer(100 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil
 			case <-timer.C:
 			}
-			continue
-		}
-		batchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		// amqp091-go ignores the context in PublishWithContext. Interrupt a
-		// blocked socket write as well as waiting for publisher confirmations.
-		stop := context.AfterFunc(batchCtx, func() { _ = conn.CloseDeadline(time.Now()) })
-		err := a.publishOutboxBatch(batchCtx, ch, confirm, returned, rows)
-		stop()
-		cancel()
-		if err != nil {
-			return err
 		}
 	}
+	return nil
 }
 
-func (a *App) publishOutboxBatch(ctx context.Context, ch *amqp.Channel, confirm <-chan amqp.Confirmation, returned <-chan amqp.Return, rows []Outbox) error {
+// One transaction owns a bounded batch through broker confirmation. READ
+// COMMITTED avoids locking gaps where the API inserts new events. Rollback
+// or loss of the MySQL session releases the claim without a lease sweeper.
+// A crash after the broker accepted a message can still replay its original ID.
+func (a *App) relayOutboxBatch(parent context.Context, send func(context.Context, []Outbox) error) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	var rows []Outbox
+	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A filesort can lock the entire pending set before applying LIMIT.
+		// InnoDB appends the primary key (id) to this secondary index.
+		if err := tx.Raw(`SELECT * FROM outboxes FORCE INDEX (idx_outbox_pending_created)
+            WHERE published_at IS NULL ORDER BY created_at, id
+            LIMIT ? FOR UPDATE SKIP LOCKED`, outboxBatchSize).Scan(&rows).Error; err != nil || len(rows) == 0 {
+			return err
+		}
+		ids := make([]string, len(rows))
+		for i := range rows {
+			ids[i] = rows[i].ID
+		}
+		if err := send(ctx, rows); err != nil {
+			return err
+		}
+		result := tx.Model(&Outbox{}).Where("id IN ? AND published_at IS NULL", ids).Update("published_at", time.Now())
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != int64(len(ids)) {
+			return errors.New("outbox batch changed during delivery")
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+func sendOutboxBatch(ctx context.Context, ch *amqp.Channel, confirm <-chan amqp.Confirmation, returned <-chan amqp.Return, rows []Outbox) error {
 	first := ch.GetNextPublishSeqNo()
-	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -83,12 +110,8 @@ func (a *App) publishOutboxBatch(ctx context.Context, ch *amqp.Channel, confirm 
 		if err := ch.PublishWithContext(ctx, "owlet.events", "events", true, false, amqp.Publishing{DeliveryMode: amqp.Persistent, ContentType: "application/json", MessageId: row.ID, Body: row.Payload}); err != nil {
 			return err
 		}
-		ids = append(ids, row.ID)
 	}
-	if err := mq.AwaitConfirm(ctx, confirm, returned, first, len(rows)); err != nil {
-		return err
-	}
-	return a.db.WithContext(ctx).Model(&Outbox{}).Where("id IN ? AND published_at IS NULL", ids).Update("published_at", time.Now()).Error
+	return mq.AwaitConfirm(ctx, confirm, returned, first, len(rows))
 }
 
 func handleDelivery(ctx context.Context, d amqp.Delivery, process func(context.Context, event) error, publish func(context.Context, string, string, amqp.Publishing) error) error {
