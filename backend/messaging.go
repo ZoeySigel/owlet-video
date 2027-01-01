@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	messagerepo "github.com/ZoeySigel/owlet-video/backend/internal/infra/persistence/message"
@@ -36,21 +39,73 @@ func (a *App) conversations(c *gin.Context) {
 	c.JSON(200, peers)
 }
 
+const threadPageSize = 50
+
+// Keep the original array response for clients that only read the latest messages.
 func (a *App) thread(c *gin.Context) {
+	a.readThread(c, 0, false)
+}
+
+func (a *App) threadHistory(c *gin.Context) {
+	// URL.Query silently drops malformed escapes, which could replay page one.
+	params, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		errorJSON(c, 400, "invalid_cursor")
+		return
+	}
+	var before uint64
+	if values, present := params["before"]; present {
+		before, err = strconv.ParseUint(values[0], 10, 64)
+		if len(values) != 1 || err != nil || before == 0 {
+			errorJSON(c, 400, "invalid_cursor")
+			return
+		}
+	}
+	a.readThread(c, before, true)
+}
+
+func (a *App) readThread(c *gin.Context, before uint64, paged bool) {
 	peer, ok := paramID(c, "peer")
 	if !ok {
 		return
 	}
-	uid := currentID(c)
-	var messages []Message
-	if a.db.WithContext(c.Request.Context()).Where("(sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)", uid, peer, peer, uid).Order("id DESC").Limit(50).Find(&messages).Error != nil {
+	items, err := a.threadMessages(c.Request.Context(), currentID(c), peer, before)
+	if err != nil {
 		errorJSON(c, 500, "query_failed")
 		return
 	}
-	for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
-		messages[i], messages[j] = messages[j], messages[i]
+	next := ""
+	if len(items) > threadPageSize {
+		items = items[:threadPageSize]
+		next = strconv.FormatUint(uint64(items[len(items)-1].ID), 10)
 	}
-	c.JSON(200, messages)
+	slices.Reverse(items)
+	c.Header("Cache-Control", "private, no-store")
+	if !paged {
+		c.JSON(200, items)
+		return
+	}
+	c.JSON(200, gin.H{"items": items, "nextCursor": next})
+}
+
+func (a *App) threadMessages(ctx context.Context, uid, peer uint, before uint64) ([]Message, error) {
+	// Seek each side of the (sender_id, recipient_id, id) index separately.
+	// Merge at most two pages of IDs in one statement, then fetch only the
+	// winning rows. UNION also avoids duplicates for legacy self-messages.
+	db := a.db.WithContext(ctx)
+	direction := func(from, to uint) *gorm.DB {
+		q := db.Model(&Message{}).Select("id").Where("sender_id = ? AND recipient_id = ?", from, to)
+		if before != 0 {
+			q = q.Where("id < ?", before)
+		}
+		return q.Order("id DESC").Limit(threadPageSize + 1)
+	}
+	items := []Message{}
+	err := db.Raw(`SELECT m.* FROM messages m JOIN (
+        (?) UNION (?) ORDER BY id DESC LIMIT ?
+    ) AS page ON page.id = m.id ORDER BY m.id DESC`,
+		direction(uid, peer), direction(peer, uid), threadPageSize+1).Scan(&items).Error
+	return items, err
 }
 
 func (a *App) sendMessage(c *gin.Context) {

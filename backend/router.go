@@ -67,6 +67,7 @@ func (a *App) router() *gin.Engine {
 	auth.DELETE("/users/:id/follow", a.rateLimit("follow", 20, time.Minute), a.changeFollow(a.core.relation.Unfollow))
 	auth.GET("/messages", a.conversations)
 	auth.GET("/messages/:peer", a.thread)
+	auth.GET("/messages/:peer/history", a.threadHistory)
 	auth.POST("/messages/:peer", a.sendMessage)
 	auth.GET("/notifications", a.notifications)
 	auth.GET("/notifications/unread", a.unreadCount)

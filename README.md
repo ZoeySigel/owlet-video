@@ -214,11 +214,24 @@ E2E_ORIGIN=http://localhost:3000 \
 | 内容发现 | `GET /videos`、`GET /feed-items`、`POST /feed-queries`、`GET /tags/:tag/videos` |
 | 上传与发布 | `POST /uploads`、`PUT /uploads/:id/chunks/:index`、`POST /uploads/:id/complete`、`POST /videos` |
 | 互动与关系 | `PUT/DELETE /videos/:id/like`、`GET/POST /videos/:id/comments`、`PUT/DELETE /users/:id/follow` |
-| 消息与通知 | `GET/POST /messages/:peer`、`GET /notifications`、`GET /notifications/stream`、`GET /message-center` |
+| 消息与通知 | `GET/POST /messages/:peer`、`GET /messages/:peer/history`、`GET /notifications`、`GET /notifications/stream`、`GET /message-center` |
 | 观看与播放 | `POST /video-view-events`、`POST /playback-qos-reports` |
 | 管理后台 | `GET /admin/overview`、`GET /admin/users`、`GET /admin/videos` |
 
 完整路由与鉴权规则见 [router.go](backend/router.go)、[session.go](backend/session.go) 和 [admin.go](backend/admin.go)。
+
+**私信历史**
+
+私信页面首次请求 `GET /messages/:peer/history`，返回最近 50 条以内的 `items`，按消息 ID 从小到大排列。若 `nextCursor` 非空，将该十进制字符串原样传入 `?before=...`，即可读取严格早于该 ID 的消息。不要用 JavaScript 数值重算游标。新消息不会挤占旧页，重新打开会话可查看最新消息。原 `GET /messages/:peer` 仍返回最近 50 条以内的数组。
+
+新库初始化时会建立 `idx_messages_thread`。已验证的旧库仍能直接读取，启动时不会自动改表。大表建议先用 `SHOW INDEX FROM messages` 核对，若缺少同等索引，可在评估磁盘空间和建索引开销后单独执行 `CREATE INDEX idx_messages_thread ON messages (sender_id, recipient_id, id)`，方便两个方向分别按 ID 定位。
+
+私信翻页测试使用上面的 Playwright、`NODE_PATH` 和测试库 `CORE_TEST_MYSQL_DSN`。测试临时创建独立数据库和本地 HTTP 服务，检查加载失败重试、阅读位置、翻页时发送消息以及切换联系人时取消请求。无需邀请码或运行中的站点。
+
+```bash
+(cd frontend && npm run build)
+(cd backend && OWLET_MESSAGE_BROWSER=1 go test -race -count=1 -run '^TestMessageHistory' .)
+```
 
 `GET /livez` 检查 API 进程存活，`GET /healthz` 检查数据库与缓存状态。数据库不可用时返回 HTTP 503；Redis 不可用时返回 HTTP 200，并在响应体中标记 `status: degraded`。
 

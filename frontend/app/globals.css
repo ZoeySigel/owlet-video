@@ -1433,6 +1433,10 @@ input::file-selector-button {
   gap: 14px;
   background: #fcfcfe;
 }
+.thread-older {
+  align-self: center;
+  flex-shrink: 0;
+}
 .bubble {
   background: #edf0f6;
   border: 1px solid #e2e6ef;
