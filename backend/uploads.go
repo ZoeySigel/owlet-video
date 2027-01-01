@@ -28,6 +28,7 @@ var (
 	errMediaCapacity = errors.New("media_capacity_reached")
 	errDiskSpace     = errors.New("disk_space_low")
 	errCompleted     = errors.New("already_completed")
+	errUploadExpired = errors.New("upload_expired")
 )
 
 // Read state from the primary key, never from a cache that an older chunk
@@ -38,19 +39,23 @@ func (a *App) uploadFor(c *gin.Context) (Upload, bool) {
 		errorJSON(c, 400, "invalid_upload")
 		return Upload{}, false
 	}
-	var u Upload
+	var row struct {
+		Upload
+		CheckedAt time.Time
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
 	defer cancel()
-	err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", id, currentID(c)).Take(&u).Error
+	err := a.db.WithContext(ctx).Model(&Upload{}).Select("uploads.*, UTC_TIMESTAMP(3) AS checked_at").
+		Where("id = ? AND user_id = ?", id, currentID(c)).Take(&row).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		errorJSON(c, 404, "upload_not_found")
 	case err != nil:
 		errorJSON(c, 503, "upload_unavailable")
-	case time.Since(u.CreatedAt) >= uploadTTL:
-		errorJSON(c, 410, "upload_expired")
+	case !row.CreatedAt.After(row.CheckedAt.Add(-uploadTTL)):
+		errorJSON(c, 410, errUploadExpired.Error())
 	default:
-		return u, true
+		return row.Upload, true
 	}
 	return Upload{}, false
 }
@@ -74,13 +79,18 @@ func (a *App) initUpload(c *gin.Context) {
 	defer cancel()
 	u := Upload{UserID: currentID(c), FileMD5: strings.ToLower(body.MD5), Size: body.Size, Chunks: body.Chunks}
 	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Serialize lookup/create only for this author, across API instances.
-		var owner struct{ ID uint }
-		if err := tx.Table("account").Select("id").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", u.UserID).Take(&owner).Error; err != nil {
+		// Acquire the site-wide lock before the first consistent read. A
+		// REPEATABLE READ snapshot taken while waiting could miss a new grant.
+		if err := lockMediaCapacity(tx, clause.LockingStrengthUpdate); err != nil {
 			return err
 		}
+		now, err := uploadTime(tx)
+		if err != nil {
+			return err
+		}
+		cutoff := now.Add(-uploadTTL)
 		var existing Upload
-		err := tx.Where("user_id = ? AND file_md5 = ? AND size = ? AND chunks = ? AND published = ? AND created_at > ?", u.UserID, u.FileMD5, u.Size, u.Chunks, false, time.Now().Add(-uploadTTL)).Order("created_at DESC").Take(&existing).Error
+		err = tx.Where("user_id = ? AND file_md5 = ? AND size = ? AND chunks = ? AND published = ? AND created_at > ?", u.UserID, u.FileMD5, u.Size, u.Chunks, false, cutoff).Order("created_at DESC").Take(&existing).Error
 		if err == nil {
 			u = existing
 			return nil
@@ -88,17 +98,13 @@ func (a *App) initUpload(c *gin.Context) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		// Hidden videos still occupy space. The public videos view filters them out.
-		var used int64
-		if err := tx.Table("video").Select("COALESCE(SUM(size),0)").Scan(&used).Error; err != nil {
+		if err := checkMediaCapacity(tx, cutoff, a.cfg.MaxMediaBytes, u.Size); err != nil {
 			return err
-		}
-		if a.cfg.MaxMediaBytes < u.Size || used > a.cfg.MaxMediaBytes-u.Size {
-			return errMediaCapacity
 		}
 		if free, err := freeBytes(a.cfg.DataDir); err == nil && free < uint64(diskReserve+u.Size) {
 			return errDiskSpace
 		}
+		u.CreatedAt = now
 		u.ID = uuid.NewString()
 		return tx.Create(&u).Error
 	})
@@ -174,7 +180,7 @@ func (a *App) uploadChunk(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
 	defer cancel()
 	err = a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, err := lockUpload(tx, u.ID, u.UserID)
+		current, err := lockActiveUpload(tx, u.ID, u.UserID)
 		if err != nil {
 			return err
 		}
@@ -188,6 +194,8 @@ func (a *App) uploadChunk(c *gin.Context) {
 		return os.Rename(path, dest)
 	})
 	switch {
+	case errors.Is(err, errUploadExpired):
+		errorJSON(c, 410, err.Error())
 	case errors.Is(err, errCompleted):
 		errorJSON(c, 409, err.Error())
 	case err != nil:
@@ -230,7 +238,7 @@ func (a *App) completeUpload(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), a.state().cfg.DBTimeout)
 	defer cancel()
 	err = a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, err := lockUpload(tx, u.ID, u.UserID)
+		current, err := lockActiveUpload(tx, u.ID, u.UserID)
 		if err != nil || current.Completed {
 			return err
 		}
@@ -240,6 +248,10 @@ func (a *App) completeUpload(c *gin.Context) {
 		}
 		return tx.Model(&current).Updates(map[string]any{"completed": true, "stored_path": dest}).Error
 	})
+	if errors.Is(err, errUploadExpired) {
+		errorJSON(c, 410, err.Error())
+		return
+	}
 	if err != nil {
 		errorJSON(c, 500, "upload_complete_failed")
 		return
@@ -250,7 +262,7 @@ func (a *App) completeUpload(c *gin.Context) {
 
 func (a *App) cleanupUploads() error {
 	var stale []Upload
-	return a.db.Where("created_at < ? AND published = ?", time.Now().Add(-2*uploadTTL), false).FindInBatches(&stale, 100, func(db *gorm.DB, _ int) error {
+	return a.db.Where("created_at < UTC_TIMESTAMP(3) - INTERVAL ? SECOND AND published = ?", int64(2*uploadTTL/time.Second), false).FindInBatches(&stale, 100, func(db *gorm.DB, _ int) error {
 		for _, u := range stale {
 			if err := db.Transaction(func(tx *gorm.DB) error {
 				current, err := lockUpload(tx, u.ID, u.UserID)

@@ -259,6 +259,8 @@ func TestUploadPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(get(), 200, `"published":false`)
+	check(init(), 201, id)
+	check(post("/api/v1/uploads", strings.Replace(initBody, hash, strings.Repeat("a", 32), 1)), 507, "media_capacity_reached")
 	var video Video
 	published := 0
 	for _, w := range concurrentRequests(4, publish) {
@@ -292,6 +294,10 @@ func TestUploadPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(init(), 507, "media_capacity_reached")
+	// The published upload and hidden video represent the same bytes.
+	if err := checkMediaCapacity(db, time.Now().Add(-uploadTTL), int64(len(clip))+1, 1); err != nil {
+		t.Fatalf("publication counted twice: %v", err)
+	}
 }
 
 func TestUploadCleanupBoundaries(t *testing.T) {
