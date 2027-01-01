@@ -227,6 +227,19 @@ E2E_ORIGIN=http://localhost:3000 \
 | 观看与播放 | `POST /video-view-events`、`POST /playback-qos-reports` |
 | 管理后台 | `GET /admin/overview`、`GET /admin/users`、`GET /admin/videos` |
 
+**重试评论**
+
+登录后向 `POST /api/v1/videos/:id/comments` 发送 `{"body":"评论内容"}`，可携带最长 128 字节的 `Idempotency-Key`。在同一账号下，同一个键只能用于同一视频和同一正文（忽略首尾空白）。首次提交和成功重试都返回 HTTP 201、同一评论 ID 和当前评论数 `commentsCount`。更换视频或改用其他有效正文会返回 HTTP 409 和 `comment_idempotency_conflict`。已删除的评论不会因重试而恢复。不带键时，每次提交独立创建评论。
+
+播放页仅在当前页面内存中保留未确认提交的键。网络中断后可直接再次点击“发表评论”。提交不同内容、切换账号或确认成功后再次发送均使用新键。刷新或离开页面后请先核对评论列表。
+
+浏览器回归测试会让服务端完成写入后再截断响应。按上文配置 Playwright、`NODE_PATH` 和隔离测试库的 `TEST_MYSQL_DSN`、`TEST_REDIS_ADDR`，保持测试依赖运行，从项目根目录执行以下命令。
+
+```bash
+(cd frontend && npm run build)
+(cd backend && OWLET_COMMENT_BROWSER=1 go test -race -count=1 -run '^TestCommentRetry' .)
+```
+
 完整路由与鉴权规则见 [router.go](backend/router.go)、[session.go](backend/session.go) 和 [admin.go](backend/admin.go)。
 
 **私信历史**
